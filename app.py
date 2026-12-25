@@ -883,7 +883,8 @@ with tab_vault:
                 if b3.button("Delete", key=f"del_{fname}", width="stretch"):
                     delete_strategy_from_vault(fname)
                     st.rerun()
-st.divider()
+
+    st.divider()
     st.subheader("Saved Backtest Leaderboard")
     if HISTORY_FILE.exists():
         try:
