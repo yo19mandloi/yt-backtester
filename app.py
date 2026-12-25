@@ -1,3 +1,4 @@
+import json
 import os
 import traceback
 from datetime import datetime
@@ -7,6 +8,17 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+from analytics import (
+    build_ist_heatmap_figure,
+    build_monthly_returns_figure,
+    build_walk_forward_table,
+    compute_quant_metrics,
+    delete_strategy_from_vault,
+    list_vault_strategies,
+    run_monte_carlo,
+    save_strategy_to_vault,
+    split_walk_forward_dates,
+)
 from engine import (
     DATA_DIR,
     FractionalBacktest,
@@ -86,6 +98,13 @@ for key, default in {
     "last_funding": None,
     "last_plot_html": None,
     "ai_verdict": "",
+    "last_props": {
+        "trade_on_close": False,
+        "leverage": 1,
+        "hedging": False,
+        "order_size_mode": "Strategy Default (Code)",
+        "order_size_val": 1.0,
+    },
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -136,7 +155,7 @@ if uploaded_files:
     )
     save_name = st.sidebar.text_input("Save dataset as", value=default_name)
 
-    if st.sidebar.button("Merge & Save Dataset", use_container_width=True, type="primary"):
+    if st.sidebar.button("Merge & Save Dataset", width="stretch", type="primary"):
         try:
             with st.spinner("Merging and cleaning files..."):
                 frames = [read_single_ohlcv(f) for f in uploaded_files]
@@ -162,9 +181,9 @@ if selected_csv:
         data=(DATA_DIR / selected_csv).read_bytes(),
         file_name=selected_csv,
         mime="text/csv",
-        use_container_width=True,
+        width="stretch",
     )
-    if st.sidebar.button("Delete Selected CSV", use_container_width=True):
+    if st.sidebar.button("Delete Selected CSV", width="stretch"):
         (DATA_DIR / selected_csv).unlink(missing_ok=True)
         st.rerun()
 
@@ -222,8 +241,11 @@ auto_fix = st.sidebar.checkbox("Auto-Fix Code Errors (up to 3x)", value=True)
 render_plot = st.sidebar.checkbox("Render Interactive Bokeh Chart", value=True)
 
 # Load dataset & apply warmup + date filter
+full_df = None
 df = None
 actual_warmup = 0
+warmup_bars = 300
+
 if selected_csv:
     try:
         full_df = cached_load_csv(
@@ -258,12 +280,14 @@ if selected_csv:
     except Exception as e:
         st.error(f"Error loading CSV: {e}")
 
+effective_comm = ((float(maker_pct) + float(taker_pct)) / 2.0 + float(slippage_pct)) / 100.0
+
 # ==========================================
 # MAIN INTERFACE
 # ==========================================
 st.title("Strategy Lab")
-tab_lab, tab_pine, tab_parity, tab_history = st.tabs(
-    ["Strategy Lab", "Pine Script v6 Export", "TV Parity Checker", "Saved History"]
+tab_lab, tab_quant, tab_pine, tab_parity, tab_vault = st.tabs(
+    ["Strategy Lab", "Quant Validation", "Pine Script v6 Export", "TV Parity Checker", "Vault & History"]
 )
 
 # ------------------------------------------
@@ -275,7 +299,7 @@ with tab_lab:
         st.caption(
             f"Active dataset: **{selected_csv}** | **{test_bars:,} test bars** "
             f"(+{actual_warmup:,} warmup bars) | {df.index.min()} to {df.index.max()} (IST) | "
-            f"Effective blended fee/side: **{(maker_pct + taker_pct) / 2 + slippage_pct:.3f}%**"
+            f"Effective blended fee/side: **{effective_comm * 100:.3f}%**"
         )
     elif selected_csv:
         st.warning("Selected date range has 0 bars. Widen Start/End Date in the sidebar.")
@@ -320,6 +344,7 @@ with tab_lab:
                     rules = ai_extract_rules(client, model_name, src, label)
                     st.session_state["extracted_rules"] = rules
                     st.session_state["strategy_code"] = ""
+                    st.session_state["strategy_params"] = {}
                     st.session_state["pine_code"] = ""
                     st.session_state["last_stats"] = None
                     st.session_state["ai_verdict"] = ""
@@ -347,6 +372,7 @@ with tab_lab:
                     client = get_gemini_client(api_key)
                     code = ai_generate_strategy_code(client, model_name, edited_rules, use_session)
                     st.session_state["strategy_code"] = code
+                    st.session_state["strategy_params"] = {}
                 st.success("Strategy code generated! Inspect it below before running.")
             except Exception as e:
                 st.error(f"Code generation failed: {e}")
@@ -371,25 +397,28 @@ with tab_lab:
                     st.caption("No editable class-level inputs detected in `GeneratedStrategy`.")
                 else:
                     cols = st.columns(3)
+                    saved_params = st.session_state.get("strategy_params", {})
                     for idx, (p_name, default_val) in enumerate(detected_inputs.items()):
                         label = p_name.replace("_", " ").title()
+                        init_val = saved_params.get(p_name, default_val)
                         wkey = f"tv_in_{p_name}_{repr(default_val)}"
                         with cols[idx % 3]:
                             if isinstance(default_val, bool):
-                                strategy_params[p_name] = st.checkbox(label, value=default_val, key=wkey)
+                                strategy_params[p_name] = st.checkbox(label, value=bool(init_val), key=wkey)
                             elif isinstance(default_val, int):
                                 strategy_params[p_name] = int(
-                                    st.number_input(label, value=default_val, step=1, key=wkey)
+                                    st.number_input(label, value=int(init_val), step=1, key=wkey)
                                 )
                             elif isinstance(default_val, float):
                                 step_val = 0.01 if abs(default_val) < 1 else 0.1
                                 strategy_params[p_name] = float(
-                                    st.number_input(label, value=default_val, step=step_val, format="%.4f", key=wkey)
+                                    st.number_input(label, value=float(init_val), step=step_val, format="%.4f", key=wkey)
                                 )
                             elif isinstance(default_val, str):
-                                strategy_params[p_name] = st.text_input(label, value=default_val, key=wkey)
+                                strategy_params[p_name] = st.text_input(label, value=str(init_val), key=wkey)
 
                     if st.button("Reset Inputs to Default"):
+                        st.session_state["strategy_params"] = {}
                         for k in list(st.session_state.keys()):
                             if k.startswith("tv_in_"):
                                 del st.session_state[k]
@@ -430,12 +459,18 @@ with tab_lab:
                 )
 
         st.session_state["strategy_params"] = strategy_params
+        st.session_state["last_props"] = {
+            "trade_on_close": trade_on_close,
+            "leverage": leverage,
+            "hedging": hedging,
+            "order_size_mode": order_size_mode,
+            "order_size_val": order_size_val,
+        }
 
         if st.button("Run Backtest", type="primary", disabled=(df is None)):
             max_attempts = 4 if (auto_fix and api_key) else 1
             current_code = edited_code
             status_box = st.empty()
-            effective_comm = ((float(maker_pct) + float(taker_pct)) / 2.0 + float(slippage_pct)) / 100.0
 
             for attempt in range(1, max_attempts + 1):
                 try:
@@ -524,6 +559,34 @@ with tab_lab:
         c6.metric("Est. Funding", f"{funding['total_funding']:+.2f}")
         c7.metric("Buy & Hold", f"{stats['Buy & Hold Return [%]']:.2f}%")
 
+        # Quick Save to Strategy Vault
+        with st.expander("Save Current Strategy to Vault"):
+            v_col1, v_col2 = st.columns([3, 1])
+            vault_name = v_col1.text_input("Strategy Name", placeholder="e.g., BTC_4H_CRT_15m_v1")
+            if v_col2.button("Save to Vault", width="stretch", type="primary"):
+                if not vault_name.strip():
+                    st.warning("Enter a strategy name first.")
+                else:
+                    fname = save_strategy_to_vault(
+                        vault_name,
+                        {
+                            "dataset": selected_csv or "",
+                            "resample": resample_tf,
+                            "rules": st.session_state["extracted_rules"],
+                            "python_code": st.session_state["strategy_code"],
+                            "pine_code": st.session_state["pine_code"],
+                            "params": st.session_state["strategy_params"],
+                            "metrics": {
+                                "Return_%": round(float(stats["Return [%]"]), 2),
+                                "Win_Rate_%": round(float(stats["Win Rate [%]"]), 2) if pd.notna(stats["Win Rate [%]"]) else 0.0,
+                                "Profit_Factor": round(float(stats["Profit Factor"]), 2) if pd.notna(stats["Profit Factor"]) else 0.0,
+                                "Max_DD_%": round(float(stats["Max. Drawdown [%]"]), 2),
+                                "Trades": int(stats["# Trades"]),
+                            },
+                        },
+                    )
+                    st.success(f"Saved to Vault as `{fname}`! Open the **Vault & History** tab to reload or export JSON.")
+
         if st.session_state["last_plot_html"]:
             components.html(st.session_state["last_plot_html"], height=620, scrolling=True)
 
@@ -532,7 +595,7 @@ with tab_lab:
             st.table(pd.DataFrame(display_stats.items(), columns=["Metric", "Value"]))
 
         with st.expander(f"Trade Log ({len(trades_df)} trades)"):
-            st.dataframe(trades_df, use_container_width=True)
+            st.dataframe(trades_df, width="stretch")
             st.download_button(
                 "Download Trades CSV",
                 data=trades_df.to_csv(index=False),
@@ -558,7 +621,123 @@ with tab_lab:
             st.markdown(st.session_state["ai_verdict"])
 
 # ------------------------------------------
-# TAB 2: PINE SCRIPT V6 EXPORT
+# TAB 2: QUANT VALIDATION (PHASE 2)
+# ------------------------------------------
+with tab_quant:
+    st.subheader("Quant Validation & Stress Testing")
+
+    if st.session_state["last_trades"] is None or st.session_state["last_trades"].empty:
+        st.info("Run a backtest in the **Strategy Lab** tab first to unlock heatmaps and Monte Carlo validation.")
+    else:
+        trades_df = st.session_state["last_trades"]
+        qm = compute_quant_metrics(trades_df)
+
+        q1, q2, q3, q4, q5, q6 = st.columns(6)
+        q1.metric("Expectancy / Trade", f"{qm['expectancy']:+.2f}")
+        q2.metric("Payoff Ratio", f"{qm['payoff_ratio']:.2f}")
+        q3.metric("Max Losing Streak", f"{qm['max_consec_losses']}")
+        q4.metric("Avg Win / Loss", f"+{qm['avg_win']:.1f} / -{qm['avg_loss']:.1f}")
+        q5.metric("Longs (WR / PnL)", f"{qm['long_count']} | {qm['long_wr']}%", f"{qm['long_pnl']:+.1f}")
+        q6.metric("Shorts (WR / PnL)", f"{qm['short_count']} | {qm['short_wr']}%", f"{qm['short_pnl']:+.1f}")
+
+        st.divider()
+        st.plotly_chart(build_monthly_returns_figure(trades_df, initial_cash), width="stretch")
+
+        st.divider()
+        hm_metric = st.radio(
+            "IST Heatmap Metric",
+            ["Total PnL", "Win Rate (%)", "Trade Count"],
+            horizontal=True,
+        )
+        st.plotly_chart(build_ist_heatmap_figure(trades_df, metric=hm_metric), width="stretch")
+
+        st.divider()
+        st.subheader("Monte Carlo Trade-Order Simulator")
+        mc1, mc2, mc3 = st.columns([2, 2, 1])
+        n_sims = mc1.slider("Number of Simulations", min_value=100, max_value=2000, value=1000, step=100)
+        mc_mode = mc2.selectbox("Simulation Mode", ["Additive (PnL)", "Compounded (ReturnPct)"])
+        run_mc = mc3.button("Run Monte Carlo", type="primary", width="stretch")
+
+        if run_mc or "mc_result" in st.session_state:
+            if run_mc:
+                st.session_state["mc_result"] = run_monte_carlo(trades_df, initial_cash, n_sims=n_sims, mode=mc_mode)
+            mc_sum, mc_fig = st.session_state["mc_result"]
+            s1, s2, s3, s4, s5 = st.columns(5)
+            s1.metric("Median Final Equity", f"{mc_sum['median_equity']:.2f}")
+            s2.metric("Worst 5% Equity", f"{mc_sum['p5_equity']:.2f}")
+            s3.metric("Median Max DD", f"{mc_sum['median_dd_pct']:.1f}%")
+            s4.metric("Worst 5% Max DD", f"{mc_sum['p95_worst_dd_pct']:.1f}%")
+            s5.metric("Risk of 50% DD", f"{mc_sum['risk_of_50_dd_pct']:.1f}%")
+            st.plotly_chart(mc_fig, width="stretch")
+
+        st.divider()
+        st.subheader("Walk-Forward Split (In-Sample vs. Out-of-Sample)")
+        if full_df is None or not st.session_state["strategy_code"]:
+            st.caption("Load a dataset and generate strategy code to run a walk-forward split.")
+        else:
+            wf1, wf2 = st.columns([3, 1])
+            is_pct = wf1.slider("In-Sample Split (%)", min_value=50, max_value=85, value=70, step=5)
+            is_start, is_end, oos_start, oos_end = split_walk_forward_dates(full_df, is_pct)
+            st.caption(
+                f"In-Sample: **{is_start} → {is_end}** | Out-of-Sample: **{oos_start} → {oos_end}** "
+                f"(Warmup buffer: {warmup_bars} bars each)"
+            )
+            if wf2.button("Run Walk-Forward", type="primary", width="stretch"):
+                try:
+                    props = st.session_state["last_props"]
+                    with st.spinner("Running In-Sample and Out-of-Sample backtests..."):
+                        is_df, _ = apply_warmup_and_date_filter(full_df, is_start, is_end, warmup_bars)
+                        oos_df, _ = apply_warmup_and_date_filter(full_df, oos_start, oos_end, warmup_bars)
+
+                        is_stats, _, _, _ = execute_backtest(
+                            df=is_df,
+                            code=st.session_state["strategy_code"],
+                            strategy_params=st.session_state["strategy_params"],
+                            initial_cash=initial_cash,
+                            effective_commission=effective_comm,
+                            exclusive_orders=exclusive_orders,
+                            trade_on_close=props["trade_on_close"],
+                            leverage=props["leverage"],
+                            hedging=props["hedging"],
+                            use_fractional=use_fractional,
+                            order_size_mode=props["order_size_mode"],
+                            order_size_val=props["order_size_val"],
+                            funding_rate_8h_pct=funding_8h_pct,
+                            render_plot=False,
+                        )
+                        oos_stats, _, _, _ = execute_backtest(
+                            df=oos_df,
+                            code=st.session_state["strategy_code"],
+                            strategy_params=st.session_state["strategy_params"],
+                            initial_cash=initial_cash,
+                            effective_commission=effective_comm,
+                            exclusive_orders=exclusive_orders,
+                            trade_on_close=props["trade_on_close"],
+                            leverage=props["leverage"],
+                            hedging=props["hedging"],
+                            use_fractional=use_fractional,
+                            order_size_mode=props["order_size_mode"],
+                            order_size_val=props["order_size_val"],
+                            funding_rate_8h_pct=funding_8h_pct,
+                            render_plot=False,
+                        )
+
+                    wf_table = build_walk_forward_table(is_stats, oos_stats)
+                    st.table(wf_table)
+
+                    is_pf = float(is_stats["Profit Factor"]) if pd.notna(is_stats["Profit Factor"]) else 0.0
+                    oos_pf = float(oos_stats["Profit Factor"]) if pd.notna(oos_stats["Profit Factor"]) else 0.0
+                    if oos_pf >= 1.2 and (is_pf == 0 or oos_pf >= is_pf * 0.7):
+                        st.success("Out-of-sample performance holds up well relative to in-sample.")
+                    elif oos_pf >= 1.0:
+                        st.warning("Out-of-sample is marginally profitable but noticeably weaker than in-sample.")
+                    else:
+                        st.error("Out-of-sample is unprofitable — high risk of overfitting to historical data.")
+                except Exception as e:
+                    st.error(f"Walk-forward failed: {e}")
+
+# ------------------------------------------
+# TAB 3: PINE SCRIPT V6 EXPORT
 # ------------------------------------------
 with tab_pine:
     st.subheader("1-Click Non-Repainting Pine Script v6 Export")
@@ -591,7 +770,7 @@ with tab_pine:
             )
 
 # ------------------------------------------
-# TAB 3: TRADINGVIEW PARITY CHECKER
+# TAB 4: TRADINGVIEW PARITY CHECKER
 # ------------------------------------------
 with tab_parity:
     st.subheader("TradingView Parity Checker (Trade-Diff)")
@@ -636,18 +815,80 @@ with tab_parity:
                 else:
                     st.success("All trades match within your tolerance!")
 
-                st.dataframe(diff_df, use_container_width=True)
+                st.dataframe(diff_df, width="stretch")
             except Exception as e:
                 st.error(f"Could not parse TradingView CSV: {e}")
 
 # ------------------------------------------
-# TAB 4: SAVED HISTORY
+# TAB 5: FULL-CODE STRATEGY VAULT & HISTORY
 # ------------------------------------------
-with tab_history:
+with tab_vault:
+    st.subheader("Full-Code Strategy Vault")
+    st.caption(
+        "Reload saved strategies (rules, Python code, inputs, and Pine Script) in one click. "
+        "Download JSON backups or commit them to a `vault/` folder on GitHub so they survive Streamlit Cloud restarts."
+    )
+
+    import_file = st.file_uploader("Import Strategy Backup (.json)", type=["json"], key="vault_import")
+    if import_file is not None:
+        try:
+            imported = json.loads(import_file.getvalue().decode("utf-8"))
+            save_strategy_to_vault(imported.get("name", Path(import_file.name).stem), imported)
+            st.success(f"Imported `{import_file.name}` into Vault!")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Invalid vault JSON: {e}")
+
+    vault_items = list_vault_strategies()
+    if not vault_items:
+        st.info("No strategies saved in Vault yet. Run a backtest and click **Save Current Strategy to Vault**.")
+    else:
+        for item in vault_items:
+            fname = item["_filename"]
+            m = item.get("metrics", {})
+            header = (
+                f"**{item.get('name', fname)}** — "
+                f"Return: `{m.get('Return_%', 'N/A')}%` | PF: `{m.get('Profit_Factor', 'N/A')}` | "
+                f"WR: `{m.get('Win_Rate_%', 'N/A')}%` | Trades: `{m.get('Trades', 'N/A')}` | "
+                f"Saved: {item.get('saved_at_ist', '')}"
+            )
+            with st.expander(header):
+                st.caption(f"Dataset: `{item.get('dataset', 'N/A')}` | Resample: `{item.get('resample', 'N/A')}`")
+                b1, b2, b3 = st.columns(3)
+                if b1.button("Load into Lab", key=f"load_{fname}", type="primary", width="stretch"):
+                    st.session_state["extracted_rules"] = item.get("rules", "")
+                    st.session_state["strategy_code"] = item.get("python_code", "")
+                    st.session_state["pine_code"] = item.get("pine_code", "")
+                    st.session_state["strategy_params"] = item.get("params", {})
+                    st.session_state["last_stats"] = None
+                    st.session_state["last_trades"] = None
+                    st.session_state["last_plot_html"] = None
+                    st.session_state["ai_verdict"] = ""
+                    st.session_state.pop("mc_result", None)
+                    for k in list(st.session_state.keys()):
+                        if k.startswith("tv_in_"):
+                            del st.session_state[k]
+                    st.success(f"Loaded **{item.get('name', fname)}**! Switch to the **Strategy Lab** tab to run it.")
+                    st.rerun()
+
+                clean_json = {k: v for k, v in item.items() if k != "_filename"}
+                b2.download_button(
+                    "Download JSON",
+                    data=json.dumps(clean_json, indent=2).encode("utf-8"),
+                    file_name=fname,
+                    mime="application/json",
+                    key=f"dl_{fname}",
+                    width="stretch",
+                )
+                if b3.button("Delete", key=f"del_{fname}", width="stretch"):
+                    delete_strategy_from_vault(fname)
+                    st.rerun()
+
+    st.divider()
     st.subheader("Saved Backtest Leaderboard")
     if HISTORY_FILE.exists():
         hist_df = pd.read_csv(HISTORY_FILE)
-        st.dataframe(hist_df.sort_values(by="Return_%", ascending=False), use_container_width=True)
+        st.dataframe(hist_df.sort_values(by="Return_%", ascending=False), width="stretch")
         st.download_button(
             "Download History CSV",
             data=hist_df.to_csv(index=False),
