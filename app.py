@@ -280,6 +280,8 @@ def ai_audit_results(
     client: genai.Client, model: str, rules: str, stats_dict: dict, trades_sample: str
 ) -> str:
     prompt = f"""
+    def ai_audit_results(client: genai.Client, model: str, rules: str, stats_dict: dict, trades_sample: str) -> str:
+    prompt = f"""
 You are a candid quantitative trading reviewer. Analyse the backtest results below and give a practical profitability verdict and concrete improvement suggestions.
 
 Strategy Rules:
