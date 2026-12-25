@@ -1,5 +1,5 @@
-import io
 import ast
+import io
 import os
 import re
 import tempfile
@@ -77,6 +77,8 @@ def extract_python_code(text: str) -> str:
     if match:
         return match.group(1).strip()
     return text.strip()
+
+
 def parse_strategy_inputs(code: str) -> dict:
     """Safely extracts class-level inputs (bool, int, float, str) from GeneratedStrategy."""
     params = {}
@@ -107,6 +109,7 @@ def parse_strategy_inputs(code: str) -> dict:
                         pass
             break
     return params
+
 
 def read_single_ohlcv(file_obj) -> pd.DataFrame:
     name = file_obj.name.lower()
@@ -570,7 +573,8 @@ with tab_lab:
             height=340,
         )
         st.session_state["strategy_code"] = edited_code
-# --- TRADINGVIEW-STYLE STRATEGY SETTINGS ---
+
+        # --- TRADINGVIEW-STYLE STRATEGY SETTINGS ---
         strategy_params = {}
         with st.expander("Strategy Settings (Inputs & Properties)", expanded=True):
             tab_inputs, tab_props = st.tabs(["Inputs", "Properties"])
@@ -625,6 +629,7 @@ with tab_lab:
                     value=False,
                     help="Allows simultaneous long and short positions if Exclusive Orders is off.",
                 )
+
         if st.button("Run Backtest", type="primary", disabled=(df is None)):
             max_attempts = 4 if (auto_fix and api_key) else 1
             current_code = edited_code
@@ -645,7 +650,7 @@ with tab_lab:
 
                     strat_cls = namespace["GeneratedStrategy"]
                     bt_cls = FractionalBacktest if (use_fractional and FractionalBacktest is not None) else Backtest
-                  bt_kwargs = dict(
+                    bt_kwargs = dict(
                         cash=float(initial_cash),
                         commission=float(commission_pct) / 100.0,
                         exclusive_orders=exclusive_orders,
