@@ -1,4 +1,5 @@
 import io
+import ast
 import os
 import re
 import tempfile
@@ -76,7 +77,36 @@ def extract_python_code(text: str) -> str:
     if match:
         return match.group(1).strip()
     return text.strip()
+def parse_strategy_inputs(code: str) -> dict:
+    """Safely extracts class-level inputs (bool, int, float, str) from GeneratedStrategy."""
+    params = {}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return params
 
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "GeneratedStrategy":
+            for item in node.body:
+                target_name = None
+                value_node = None
+
+                if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+                    target_name = item.targets[0].id
+                    value_node = item.value
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.value is not None:
+                    target_name = item.target.id
+                    value_node = item.value
+
+                if target_name and not target_name.startswith("_") and value_node is not None:
+                    try:
+                        val = ast.literal_eval(value_node)
+                        if isinstance(val, (bool, int, float, str)):
+                            params[target_name] = val
+                    except (ValueError, SyntaxError):
+                        pass
+            break
+    return params
 
 def read_single_ohlcv(file_obj) -> pd.DataFrame:
     name = file_obj.name.lower()
@@ -540,7 +570,61 @@ with tab_lab:
             height=340,
         )
         st.session_state["strategy_code"] = edited_code
+# --- TRADINGVIEW-STYLE STRATEGY SETTINGS ---
+        strategy_params = {}
+        with st.expander("Strategy Settings (Inputs & Properties)", expanded=True):
+            tab_inputs, tab_props = st.tabs(["Inputs", "Properties"])
 
+            with tab_inputs:
+                detected_inputs = parse_strategy_inputs(edited_code)
+                if not detected_inputs:
+                    st.caption("No editable class-level inputs detected in `GeneratedStrategy`.")
+                else:
+                    cols = st.columns(3)
+                    for idx, (p_name, default_val) in enumerate(detected_inputs.items()):
+                        label = p_name.replace("_", " ").title()
+                        widget_key = f"tv_in_{p_name}_{repr(default_val)}"
+                        with cols[idx % 3]:
+                            if isinstance(default_val, bool):
+                                strategy_params[p_name] = st.checkbox(label, value=default_val, key=widget_key)
+                            elif isinstance(default_val, int):
+                                strategy_params[p_name] = int(
+                                    st.number_input(label, value=default_val, step=1, key=widget_key)
+                                )
+                            elif isinstance(default_val, float):
+                                step_val = 0.01 if abs(default_val) < 1 else 0.1
+                                strategy_params[p_name] = float(
+                                    st.number_input(label, value=default_val, step=step_val, format="%.4f", key=widget_key)
+                                )
+                            elif isinstance(default_val, str):
+                                strategy_params[p_name] = st.text_input(label, value=default_val, key=widget_key)
+
+                    if st.button("Reset Inputs to Default"):
+                        for k in list(st.session_state.keys()):
+                            if k.startswith("tv_in_"):
+                                del st.session_state[k]
+                        st.rerun()
+
+            with tab_props:
+                p_col1, p_col2, p_col3 = st.columns(3)
+                trade_on_close = p_col1.checkbox(
+                    "Fill Orders on Bar Close",
+                    value=False,
+                    help="Matches TradingView's `process_orders_on_close=true`. Leave unchecked for next-bar open.",
+                )
+                leverage = p_col2.number_input(
+                    "Leverage (x)",
+                    min_value=1,
+                    max_value=100,
+                    value=1,
+                    step=1,
+                    help="Converted to Backtesting.py margin (e.g., 10x = 0.10 margin).",
+                )
+                hedging = p_col3.checkbox(
+                    "Allow Hedging (Long & Short)",
+                    value=False,
+                    help="Allows simultaneous long and short positions if Exclusive Orders is off.",
+                )
         if st.button("Run Backtest", type="primary", disabled=(df is None)):
             max_attempts = 4 if (auto_fix and api_key) else 1
             current_code = edited_code
@@ -561,17 +645,20 @@ with tab_lab:
 
                     strat_cls = namespace["GeneratedStrategy"]
                     bt_cls = FractionalBacktest if (use_fractional and FractionalBacktest is not None) else Backtest
-                    bt_kwargs = dict(
+                  bt_kwargs = dict(
                         cash=float(initial_cash),
                         commission=float(commission_pct) / 100.0,
                         exclusive_orders=exclusive_orders,
+                        trade_on_close=trade_on_close,
+                        margin=1.0 / float(leverage),
+                        hedging=hedging,
                     )
                     if bt_cls is FractionalBacktest:
                         bt_kwargs["fractional_unit"] = 1 / 1e8
 
                     with st.spinner(f"Running backtest (attempt {attempt}/{max_attempts})..."):
                         bt = bt_cls(df, strat_cls, **bt_kwargs)
-                        stats = bt.run()
+                        stats = bt.run(**strategy_params)
 
                     st.session_state["strategy_code"] = current_code
                     st.session_state["last_stats"] = stats
