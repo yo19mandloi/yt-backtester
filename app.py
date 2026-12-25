@@ -326,6 +326,7 @@ def ai_fix_strategy_code(
         "5. NEVER pass Pine Script arguments like `comment`, `id`, or `qty` to `self.buy()` or `self.sell()`. Only use `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
         "6. Ensure `sl` and `tp` are valid floats (buy: `sl < close < tp`; sell: `tp < close < sl`) and guard against `NaN`.\n"
         f"7. {session_note}\n"
+        "12. `self.position` has NO `entry_price`, `sl`, or `tp` attributes (only `size`, `pl`, `pl_pct`, `is_long`, `is_short`, `close()`). To read entry price or modify SL/TP, use `self.trades[-1].entry_price`, `self.trades[-1].sl`, and `self.trades[-1].tp` after checking `if self.trades:`.\n"
     )
     resp = client.models.generate_content(model=model, contents=prompt)
     return extract_python_code(resp.text)
