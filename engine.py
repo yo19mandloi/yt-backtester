@@ -492,33 +492,58 @@ def parse_tradingview_trades_csv(file_obj, tz_offset_hours: float = 0.0) -> pd.D
         out = out.sort_values(["TV_EntryTime", "TV_Trade"]).reset_index(drop=True)
     return out
 
-
 def compare_trades(py_trades: pd.DataFrame, tv_trades: pd.DataFrame, price_tol_pct: float = 0.05) -> pd.DataFrame:
-    """Pairs Python and TradingView trades sequentially and computes exact diffs."""
-    py = py_trades.reset_index(drop=True)
-    tv = tv_trades.reset_index(drop=True)
-    n = max(len(py), len(tv))
+    """
+    Collapses partial TP1/TP2 legs into unique entries and aligns Python vs TradingView
+    trades by EntryTime (outer merge) so a single extra trade does not shift all later rows.
+    """
+    py = py_trades.copy()
+    py["Py_EntryTime"] = pd.to_datetime(py["EntryTime"])
+    py["Py_Dir"] = np.where(pd.to_numeric(py["Size"], errors="coerce") > 0, "Long", "Short")
+    py["Py_EntryPrice"] = pd.to_numeric(py["EntryPrice"], errors="coerce")
+    py_grouped = (
+        py.groupby("Py_EntryTime", as_index=False)
+        .agg({"Py_Dir": "first", "Py_EntryPrice": "mean"})
+        .sort_values("Py_EntryTime")
+    )
+
+    tv = tv_trades.copy()
+    tv["TV_EntryTime"] = pd.to_datetime(tv["TV_EntryTime"])
+    tv_grouped = (
+        tv.groupby("TV_EntryTime", as_index=False)
+        .agg({"TV_Dir": "first", "TV_EntryPrice": "mean"})
+        .sort_values("TV_EntryTime")
+    )
+
+    merged = pd.merge(
+        tv_grouped,
+        py_grouped,
+        left_on="TV_EntryTime",
+        right_on="Py_EntryTime",
+        how="outer",
+    )
+    merged["_sort_time"] = merged["TV_EntryTime"].fillna(merged["Py_EntryTime"])
+    merged = merged.sort_values("_sort_time").reset_index(drop=True)
+
     records = []
+    for i, row in merged.iterrows():
+        has_tv = pd.notna(row["TV_EntryTime"])
+        has_py = pd.notna(row["Py_EntryTime"])
+        rec = {
+            "#": i + 1,
+            "TV_Dir": row["TV_Dir"] if has_tv else None,
+            "TV_EntryTime": row["TV_EntryTime"] if has_tv else pd.NaT,
+            "TV_EntryPrice": round(float(row["TV_EntryPrice"]), 2) if has_tv and pd.notna(row["TV_EntryPrice"]) else np.nan,
+            "Py_Dir": row["Py_Dir"] if has_py else None,
+            "Py_EntryTime": row["Py_EntryTime"] if has_py else pd.NaT,
+            "Py_EntryPrice": round(float(row["Py_EntryPrice"]), 2) if has_py and pd.notna(row["Py_EntryPrice"]) else np.nan,
+        }
 
-    for i in range(n):
-        rec = {"#": i + 1}
-        has_py = i < len(py)
-        has_tv = i < len(tv)
-
-        if has_tv:
-            rec["TV_Dir"] = tv.loc[i, "TV_Dir"]
-            rec["TV_EntryTime"] = tv.loc[i, "TV_EntryTime"]
-            rec["TV_EntryPrice"] = tv.loc[i, "TV_EntryPrice"]
-        if has_py:
-            rec["Py_Dir"] = "Long" if float(py.loc[i, "Size"]) > 0 else "Short"
-            rec["Py_EntryTime"] = pd.Timestamp(py.loc[i, "EntryTime"])
-            rec["Py_EntryPrice"] = float(py.loc[i, "EntryPrice"])
-
-        if has_py and has_tv:
+        if has_tv and has_py:
             time_diff_min = round((rec["Py_EntryTime"] - rec["TV_EntryTime"]).total_seconds() / 60.0, 1)
             price_diff_pct = (
                 round(((rec["Py_EntryPrice"] - rec["TV_EntryPrice"]) / rec["TV_EntryPrice"]) * 100.0, 4)
-                if pd.notna(rec["TV_EntryPrice"]) and rec["TV_EntryPrice"] != 0
+                if rec["TV_EntryPrice"] and pd.notna(rec["TV_EntryPrice"])
                 else np.nan
             )
             dir_match = rec["Py_Dir"] == rec["TV_Dir"]
