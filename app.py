@@ -884,16 +884,28 @@ with tab_vault:
                     delete_strategy_from_vault(fname)
                     st.rerun()
 
-    st.divider()
+st.divider()
     st.subheader("Saved Backtest Leaderboard")
     if HISTORY_FILE.exists():
-        hist_df = pd.read_csv(HISTORY_FILE)
-        st.dataframe(hist_df.sort_values(by="Return_%", ascending=False), width="stretch")
-        st.download_button(
-            "Download History CSV",
-            data=hist_df.to_csv(index=False),
-            file_name="backtest_history.csv",
-            mime="text/csv",
-        )
+        try:
+            hist_df = pd.read_csv(HISTORY_FILE, on_bad_lines="skip")
+            if not hist_df.empty and "Return_%" in hist_df.columns:
+                hist_df = hist_df.sort_values(by="Return_%", ascending=False)
+            st.dataframe(hist_df, width="stretch")
+            h_c1, h_c2 = st.columns([3, 1])
+            h_c1.download_button(
+                "Download History CSV",
+                data=hist_df.to_csv(index=False),
+                file_name="backtest_history.csv",
+                mime="text/csv",
+            )
+            if h_c2.button("Clear History", width="stretch"):
+                HISTORY_FILE.unlink(missing_ok=True)
+                st.rerun()
+        except Exception as e:
+            st.warning(f"Old history file format is incompatible ({e}).")
+            if st.button("Reset History File", type="primary"):
+                HISTORY_FILE.unlink(missing_ok=True)
+                st.rerun()
     else:
         st.info("No backtests saved yet. Run your first strategy in the Strategy Lab tab.")
