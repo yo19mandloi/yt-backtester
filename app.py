@@ -3,6 +3,7 @@ import io
 import zipfile
 import re
 import tempfile
+import traceback
 from datetime import datetime, time as dt_time
 from pathlib import Path
 
@@ -11,7 +12,13 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 from backtesting import Backtest, Strategy
+import traceback
 from backtesting.lib import crossover
+
+try:
+    from backtesting.lib import FractionalBacktest
+except ImportError:
+    FractionalBacktest = None
 from google import genai
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -236,6 +243,28 @@ def ai_generate_strategy_code(
     )
 
     prompt = f"""
+def ai_fix_strategy_code(
+    client: genai.Client,
+    model: str,
+    rules: str,
+    broken_code: str,
+    error_msg: str,
+    use_session: bool,
+) -> str:
+    session_note = (
+        "Keep the `if self.data.InSession[-1] == 1:` check before opening new trades."
+        if use_session
+        else "No session filter required."
+    )
+    prompt = f"""
+The following Backtesting.py `GeneratedStrategy` class threw an error during execution. Fix the bug while strictly preserving the trading rules.
+
+Trading Rules:
+\"\"\"{rules}\"\"\"
+
+Broken Code:
+```python
+{broken_code}
 You are an expert Python quantitative developer specialising in the `backtesting` (Backtesting.py) library.
 Convert the approved trading rules below into a single, clean, runnable Python `Strategy` subclass named `GeneratedStrategy`.
 
@@ -386,6 +415,17 @@ commission_pct = st.sidebar.number_input(
     "Commission (%)", min_value=0.0, value=0.06, step=0.01, format="%.3f"
 )
 exclusive_orders = st.sidebar.checkbox("Exclusive Orders (1 trade at a time)", value=True)
+use_fractional = st.sidebar.checkbox(
+    "Fractional Sizing (for BTC/Crypto)",
+    value=True,
+    disabled=(FractionalBacktest is None),
+    help="Allows testing BTC with small capital like $500–$1,000 instead of needing $100k+ for 1 whole unit.",
+)
+auto_fix = st.sidebar.checkbox(
+    "Auto-Fix Code Errors (up to 3x)",
+    value=True,
+    help="Agar run karte waqt error aaye, to app khud Gemini se code repair karwa kar dobara run karega.",
+)
 render_plot = st.sidebar.checkbox(
     "Render Interactive Bokeh Chart",
     value=True,
@@ -491,75 +531,97 @@ with tab_lab:
         )
         st.session_state["strategy_code"] = edited_code
 
-        if st.button("Run Backtest", type="primary", disabled=df is None):
-            try:
-                namespace = {
-                    "Strategy": Strategy,
-                    "crossover": crossover,
-                    "pd": pd,
-                    "np": np,
-                }
-                exec(edited_code, namespace)
+if st.button("Run Backtest", type="primary", disabled=(df is None)):
+            max_attempts = 4 if (auto_fix and api_key) else 1  # 1 initial + up to 3 auto-fixes
+            current_code = edited_code
+            status_box = st.empty()
+            succeeded = False
 
-                strat_cls = namespace.get("GeneratedStrategy")
-                if not isinstance(strat_cls, type) or not issubclass(strat_cls, Strategy):
-                    raise ValueError(
-                        "Code must define a Strategy subclass named 'GeneratedStrategy'."
-                    )
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    namespace = {
+                        "Strategy": Strategy,
+                        "crossover": crossover,
+                        "pd": pd,
+                        "np": np,
+                    }
+                    exec(current_code, namespace)
 
-                with st.spinner("Running backtest..."):
-                    bt = Backtest(
-                        df,
-                        strat_cls,
+                    if "GeneratedStrategy" not in namespace:
+                        raise ValueError("Code must define a class named 'GeneratedStrategy'.")
+
+                    strat_cls = namespace["GeneratedStrategy"]
+                    bt_cls = FractionalBacktest if (use_fractional and FractionalBacktest is not None) else Backtest
+                    bt_kwargs = dict(
                         cash=float(initial_cash),
                         commission=float(commission_pct) / 100.0,
                         exclusive_orders=exclusive_orders,
                     )
-                    stats = bt.run()
+                    if bt_cls is FractionalBacktest:
+                        bt_kwargs["fractional_unit"] = 1 / 1e8  # Satoshi-level precision for BTC
+
+                    with st.spinner(f"Running backtest (attempt {attempt}/{max_attempts})..."):
+                        bt = bt_cls(df, strat_cls, **bt_kwargs)
+                        stats = bt.run()
+
+                    st.session_state["strategy_code"] = current_code
                     st.session_state["last_stats"] = stats
                     st.session_state["last_trades"] = stats["_trades"].copy()
                     st.session_state["last_plot_html"] = None
 
                     if render_plot:
                         with tempfile.NamedTemporaryFile(delete=False, suffix=".html") as tmp:
-                            tmp_path = Path(tmp.name)
+                            tmp_path = tmp.name
                         try:
-                            bt.plot(filename=str(tmp_path), open_browser=False)
-                            st.session_state["last_plot_html"] = tmp_path.read_text(
-                                encoding="utf-8"
-                            )
+                            bt.plot(filename=tmp_path, open_browser=False)
+                            st.session_state["last_plot_html"] = Path(tmp_path).read_text(encoding="utf-8")
                         finally:
-                            tmp_path.unlink(missing_ok=True)
+                            Path(tmp_path).unlink(missing_ok=True)
 
-                save_to_history(
-                    {
+                    save_to_history({
                         "Timestamp_IST": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         "Dataset": selected_csv,
                         "Resample": resample_tf,
-                        "IST_Session": (
-                            f"{sess_start.strftime('%H:%M')}-{sess_end.strftime('%H:%M')}"
-                            if use_session
-                            else "24/7"
-                        ),
+                        "IST_Session": f"{sess_start.strftime('%H:%M')}-{sess_end.strftime('%H:%M')}" if use_session else "24/7",
                         "YouTube_URL": yt_url or "Manual",
                         "Return_%": round(float(stats["Return [%]"]), 2),
-                        "Win_Rate_%": (
-                            round(float(stats["Win Rate [%]"]), 2)
-                            if pd.notna(stats["Win Rate [%]"])
-                            else 0.0
-                        ),
-                        "Profit_Factor": (
-                            round(float(stats["Profit Factor"]), 2)
-                            if pd.notna(stats["Profit Factor"])
-                            else 0.0
-                        ),
+                        "Win_Rate_%": round(float(stats["Win Rate [%]"]), 2) if pd.notna(stats["Win Rate [%]"]) else 0.0,
+                        "Profit_Factor": round(float(stats["Profit Factor"]), 2) if pd.notna(stats["Profit Factor"]) else 0.0,
                         "Max_DD_%": round(float(stats["Max. Drawdown [%]"]), 2),
                         "Trades": int(stats["# Trades"]),
-                    }
-                )
-                st.success("Backtest completed and saved to history!")
-            except Exception as error:
-                st.error(f"Backtest execution failed: {error}")
+                    })
+
+                    status_box.empty()
+                    if attempt > 1:
+                        st.success(f"Auto-fixed after {attempt - 1} retry(s)! Backtest completed and saved.")
+                    else:
+                        st.success("Backtest completed and saved to history!")
+                    succeeded = True
+                    break
+
+                except Exception as e:
+                    err_trace = traceback.format_exc()
+                    if attempt < max_attempts:
+                        status_box.warning(
+                            f"Attempt {attempt} failed: `{e}` — Gemini se auto-fix karwa rahe hain ({attempt}/{max_attempts - 1})..."
+                        )
+                        try:
+                            client = get_gemini_client(api_key)
+                            current_code = ai_fix_strategy_code(
+                                client,
+                                model_name,
+                                st.session_state["extracted_rules"],
+                                current_code,
+                                err_trace,
+                                use_session,
+                            )
+                            st.session_state["strategy_code"] = current_code
+                        except Exception as fix_err:
+                            st.error(f"Auto-fix failed: {fix_err}")
+                            break
+                    else:
+                        status_box.empty()
+                        st.error(f"Backtest execution failed after {attempt} attempt(s): {e}")
 
     if st.session_state["last_stats"] is not None:
         stats = st.session_state["last_stats"]
