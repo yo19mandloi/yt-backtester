@@ -444,19 +444,26 @@ def execute_backtest(
 def parse_tradingview_trades_csv(file_obj, tz_offset_hours: float = 0.0) -> pd.DataFrame:
     """
     Parses TradingView Strategy Tester 'List of Trades' CSV export.
-    Groups Entry/Exit rows by 'Trade #' and returns clean round-trip trades.
+    Supports both legacy ('Trade #', 'Date/Time') and newer ('Trade number', 'Date and time') headers.
     """
-    tv_df = pd.read_csv(file_obj)
-    tv_df.columns = [c.strip() for c in tv_df.columns]
+    tv_df = pd.read_csv(file_obj, encoding="utf-8-sig")
+    tv_df.columns = [c.strip().lstrip("\ufeff") for c in tv_df.columns]
 
-    trade_col = next((c for c in tv_df.columns if "trade #" in c.lower()), None)
+    trade_col = next(
+        (
+            c for c in tv_df.columns
+            if c.lower() in ("trade #", "trade number", "trade no", "trade id")
+            or "trade #" in c.lower()
+        ),
+        None,
+    )
     type_col = next((c for c in tv_df.columns if c.lower() == "type"), None)
     dt_col = next((c for c in tv_df.columns if "date" in c.lower() and "time" in c.lower()), None)
     price_col = next((c for c in tv_df.columns if c.lower().startswith("price")), None)
 
     if not all([trade_col, type_col, dt_col, price_col]):
         raise ValueError(
-            "Could not detect standard TradingView columns ('Trade #', 'Type', 'Date/Time', 'Price')."
+            f"Could not detect standard TradingView columns. Found: {list(tv_df.columns)}"
         )
 
     tv_df[dt_col] = pd.to_datetime(tv_df[dt_col], errors="coerce") + pd.Timedelta(hours=tz_offset_hours)
@@ -482,7 +489,7 @@ def parse_tradingview_trades_csv(file_obj, tz_offset_hours: float = 0.0) -> pd.D
 
     out = pd.DataFrame(rows)
     if not out.empty:
-        out = out.sort_values("TV_EntryTime").reset_index(drop=True)
+        out = out.sort_values(["TV_EntryTime", "TV_Trade"]).reset_index(drop=True)
     return out
 
 
