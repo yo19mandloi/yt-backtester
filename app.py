@@ -31,6 +31,51 @@ DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
 HISTORY_FILE = Path("backtest_history.csv")
 
+SESSION_PRESETS = {
+    "24/7 (No Filter)": (False, dt_time(0, 0), dt_time(23, 59)),
+    "Asian (05:30–11:30 IST)": (True, dt_time(5, 30), dt_time(11, 30)),
+    "London (13:30–17:30 IST)": (True, dt_time(13, 30), dt_time(17, 30)),
+    "NY (18:30–23:30 IST)": (True, dt_time(18, 30), dt_time(23, 30)),
+    "London + NY (13:30–23:30 IST)": (True, dt_time(13, 30), dt_time(23, 30)),
+    "Nifty (09:15–15:15 IST)": (True, dt_time(9, 15), dt_time(15, 15)),
+    "Custom": (True, dt_time(13, 30), dt_time(23, 30)),
+}
+
+# ==========================================
+# SECRETS & OPTIONAL PASSWORD GATE
+# ==========================================
+def get_secret(key: str, default: str = "") -> str:
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        return str(st.secrets.get(key, default))
+    except Exception:
+        return default
+
+
+def check_password_gate() -> None:
+    app_password = get_secret("APP_PASSWORD", "").strip()
+    if not app_password:
+        return
+
+    if st.session_state.get("authenticated", False):
+        return
+
+    st.title("YouTube-to-Backtest Studio")
+    st.caption("Protected workspace. Enter your app password to continue.")
+    entered = st.text_input("App Password", type="password")
+    if st.button("Unlock", type="primary"):
+        if entered == app_password:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password.")
+    st.stop()
+
+
+check_password_gate()
+
 # ==========================================
 # HELPER FUNCTIONS
 # ==========================================
@@ -153,10 +198,22 @@ def read_single_ohlcv(file_obj) -> pd.DataFrame:
     return df[["time", "Open", "High", "Low", "Close", "Volume"]]
 
 
+def get_utc_ist_offset(tf: str) -> str:
+    """Returns pandas resample offset so IST-naive candles align with UTC/TradingView closes."""
+    tf_map = {
+        "1h": "30min",
+        "2h": "30min",
+        "4h": "90min",
+        "1D": "330min",
+    }
+    return tf_map.get(tf, "0min")
+
+
 @st.cache_data(show_spinner=False)
 def load_and_prepare_csv(
     filepath: str,
     resample_tf: str,
+    align_utc: bool,
     use_session: bool,
     sess_start: dt_time,
     sess_end: dt_time,
@@ -209,8 +266,9 @@ def load_and_prepare_csv(
     df = df[["Open", "High", "Low", "Close", "Volume"]].apply(pd.to_numeric, errors="coerce").dropna()
 
     if resample_tf != "Raw (No Resample)":
+        offset = get_utc_ist_offset(resample_tf) if align_utc else "0min"
         df = (
-            df.resample(resample_tf)
+            df.resample(resample_tf, offset=offset)
             .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
             .dropna()
         )
@@ -240,27 +298,23 @@ def save_to_history(record: dict) -> None:
 # GEMINI PROMPTS
 # ==========================================
 def ai_extract_rules(client: genai.Client, model: str, transcript: str, url: str) -> str:
-    prompt = f"""
-You are a quantitative trading analyst. Read the following YouTube video transcript and extract the trading strategy into a strict, objective, backtestable specification.
-
-Video URL: {url}
-
-Transcript:
-\"\"\"{transcript}\"\"\"
-
-Output in clean Markdown with these exact sections:
-- **Strategy Name:**
-- **Recommended Timeframe(s):**
-- **Indicators / Price Action Concepts:**
-- **Long Entry Rules:** (step-by-step)
-- **Short Entry Rules:** (step-by-step)
-- **Stop Loss (SL):**
-- **Take Profit (TP) / Exit Rules:**
-- **Filters / Edge Cases:** (e.g., session, trend filter, expiry)
-- **Missing or Ambiguous Details:** (flag anything the creator left out and suggest a sensible default so the user can approve or edit it)
-
-If the transcript is in Hindi or Hinglish, translate and present the rules clearly in English.
-"""
+    prompt = (
+        "You are a quantitative trading analyst. Read the following YouTube video transcript and extract the trading strategy "
+        "into a strict, objective, backtestable specification.\n\n"
+        f"Video URL: {url}\n\n"
+        f"Transcript:\n\"\"\"{transcript}\"\"\"\n\n"
+        "Output in clean Markdown with these exact sections:\n"
+        "- **Strategy Name:**\n"
+        "- **Recommended Timeframe(s):**\n"
+        "- **Indicators / Price Action Concepts:**\n"
+        "- **Long Entry Rules:** (step-by-step)\n"
+        "- **Short Entry Rules:** (step-by-step)\n"
+        "- **Stop Loss (SL):**\n"
+        "- **Take Profit (TP) / Exit Rules:**\n"
+        "- **Filters / Edge Cases:** (e.g., session, trend filter, expiry)\n"
+        "- **Missing or Ambiguous Details:** (flag anything the creator left out and suggest a sensible default so the user can approve or edit it)\n\n"
+        "If the transcript is in Hindi or Hinglish, translate and present the rules clearly in English.\n"
+    )
     resp = client.models.generate_content(model=model, contents=prompt)
     return resp.text
 
@@ -283,7 +337,7 @@ def ai_generate_strategy_code(client: genai.Client, model: str, rules: str, use_
         "2. The class MUST be named `GeneratedStrategy` and inherit from `Strategy`.\n"
         "3. Already imported in scope: `Strategy`, `crossover`, `pd` (pandas), `np` (numpy). Do NOT import `talib`, `pandas_ta`, or any external library. Write indicator calculations directly using `pandas` or `numpy`.\n"
         "4. All indicators registered with `self.I(...)` must return a 1D numpy array or pandas Series of the exact same length as `self.data`.\n"
-        "5. Avoid lookahead bias: only reference closed/current bar values (`[-1]`, `[-2]`, etc.). If the strategy uses a higher timeframe (e.g., 4H on a 15m chart), resample `self.data.df` cleanly inside `init()`, shift by 1 completed bar so there is NO repainting, and `.reindex(self.data.df.index, method='ffill')`.\n"
+        "5. Avoid lookahead bias: only reference closed/current bar values (`[-1]`, `[-2]`, etc.). If resampling to a higher timeframe on this IST-naive DataFrame, use TradingView UTC-aligned offsets: `resample('4h', offset='90min')`, `resample('1h', offset='30min')`, `resample('1D', offset='330min')`, shift by 1 completed bar so there is NO repainting, and `.reindex(self.data.df.index, method='ffill')`.\n"
         f"{session_instruction}\n"
         "7. For `self.buy(...)` and `self.sell(...)`, ensure `sl` and `tp` are strictly valid floats:\n"
         "   - For `buy`: `sl < current_close < tp`\n"
@@ -293,6 +347,8 @@ def ai_generate_strategy_code(client: genai.Client, model: str, rules: str, use_
         "9. Expose key numeric inputs (like `rr_ratio`, `atr_period`, `ema_len`) as class attributes on `GeneratedStrategy` for easy tweaking.\n"
         "10. When resampling with pandas, always use lowercase frequency strings (e.g., '4h', '1h', '15min', '5min') — NEVER uppercase 'H', 'T', or 'S'.\n"
         "11. NEVER pass Pine Script arguments like 'comment', 'id', or 'qty' to `self.buy()` or `self.sell()`. Only use valid Backtesting.py parameters: `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
+        "12. `self.position` has NO `entry_price`, `sl`, or `tp` attributes (only `size`, `pl`, `pl_pct`, `is_long`, `is_short`, `close()`). To read entry price or modify SL/TP, use `self.trades[-1].entry_price`, `self.trades[-1].sl`, and `self.trades[-1].tp` after checking `if self.trades:`.\n"
+        "13. To match TradingView Pine Script math, always compute ATR and RSI using Wilder's RMA (`ewm(alpha=1/n, adjust=False)`), NOT SMA or standard EMA.\n"
     )
     resp = client.models.generate_content(model=model, contents=prompt)
     return extract_python_code(resp.text)
@@ -320,39 +376,33 @@ def ai_fix_strategy_code(
         f"Exact Error Traceback:\n{error_msg}\n\n"
         "STRICT RULES:\n"
         f"1. Return ONLY the complete, fixed Python code inside a single {fence}python ... {fence} block.\n"
-        "2. Keep the class name `GeneratedStrategy(Strategy)`.\n"
+        "2. Keep the class name `GeneratedStrategy(Strategy)` and preserve its existing class-level input attributes.\n"
         "3. Do NOT import external libraries (`talib`, `pandas_ta`, etc.). Only `Strategy`, `crossover`, `pd`, `np` are in scope.\n"
-        "4. Use lowercase pandas resample frequencies ('4h', '1h', '15min', '5min') — NEVER uppercase 'H', 'T', or 'S'.\n"
+        "4. Use lowercase pandas resample frequencies ('4h', '1h', '15min', '5min') with UTC-aligned offsets on IST data (`offset='90min'` for '4h', `offset='30min'` for '1h') — NEVER uppercase 'H', 'T', or 'S'.\n"
         "5. NEVER pass Pine Script arguments like `comment`, `id`, or `qty` to `self.buy()` or `self.sell()`. Only use `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
         "6. Ensure `sl` and `tp` are valid floats (buy: `sl < close < tp`; sell: `tp < close < sl`) and guard against `NaN`.\n"
         f"7. {session_note}\n"
-        "12. `self.position` has NO `entry_price`, `sl`, or `tp` attributes (only `size`, `pl`, `pl_pct`, `is_long`, `is_short`, `close()`). To read entry price or modify SL/TP, use `self.trades[-1].entry_price`, `self.trades[-1].sl`, and `self.trades[-1].tp` after checking `if self.trades:`.\n"
+        "8. `self.position` has NO `entry_price`, `sl`, or `tp` attributes. Use `self.trades[-1].entry_price`, `self.trades[-1].sl`, and `self.trades[-1].tp` after checking `if self.trades:`.\n"
+        "9. Use Wilder's RMA (`ewm(alpha=1/n, adjust=False)`) for ATR and RSI to match TradingView.\n"
     )
     resp = client.models.generate_content(model=model, contents=prompt)
     return extract_python_code(resp.text)
 
 
 def ai_audit_results(client: genai.Client, model: str, rules: str, stats_dict: dict, trades_sample: str) -> str:
-    prompt = f"""
-You are a candid quantitative trading reviewer. Analyse the backtest results below and give a practical profitability verdict and concrete improvement suggestions.
-
-Strategy Rules:
-\"\"\"{rules}\"\"\"
-
-Backtest Metrics:
-{stats_dict}
-
-Sample of First 15 Trades (CSV):
-{trades_sample}
-
-Provide:
-1. **Verdict:** (e.g., Promising, Needs Filtering, Unprofitable, or Insufficient Sample Size)
-2. **Key Strengths & Red Flags:** (comment on Profit Factor, Win Rate vs. Avg R:R, Max Drawdown, and trade count)
-3. **3 Specific Optimization Ideas:** (e.g., IST session tweaks, ATR volatility filter, HTF bias, RR adjustment, trailing stop)
-4. **Next Parameter Test:** (one concrete change to try next)
-
-Keep it concise, direct, and grounded in the numbers.
-"""
+    prompt = (
+        "You are a candid quantitative trading reviewer. Analyse the backtest results below and give a practical profitability verdict "
+        "and concrete improvement suggestions.\n\n"
+        f"Strategy Rules:\n\"\"\"{rules}\"\"\"\n\n"
+        f"Backtest Metrics:\n{stats_dict}\n\n"
+        f"Sample of First 15 Trades (CSV):\n{trades_sample}\n\n"
+        "Provide:\n"
+        "1. **Verdict:** (e.g., Promising, Needs Filtering, Unprofitable, or Insufficient Sample Size)\n"
+        "2. **Key Strengths & Red Flags:** (comment on Profit Factor, Win Rate vs. Avg R:R, Max Drawdown, and trade count)\n"
+        "3. **3 Specific Optimization Ideas:** (e.g., IST session tweaks, ATR volatility filter, HTF bias, RR adjustment, trailing stop)\n"
+        "4. **Next Parameter Test:** (one concrete change to try next)\n\n"
+        "Keep it concise, direct, and grounded in the numbers.\n"
+    )
     resp = client.models.generate_content(model=model, contents=prompt)
     return resp.text
 
@@ -377,12 +427,24 @@ for key, default in {
 # ==========================================
 st.sidebar.title("Settings & Data Vault")
 
-api_key = st.sidebar.text_input(
-    "Gemini API Key",
-    value=os.getenv("GEMINI_API_KEY", ""),
-    type="password",
-    help="Reads GEMINI_API_KEY automatically if set.",
-)
+secret_api_key = get_secret("GEMINI_API_KEY", "").strip()
+if secret_api_key:
+    st.sidebar.caption("Gemini API key loaded securely from Secrets.")
+    manual_api_key = st.sidebar.text_input(
+        "Override API Key (optional)",
+        value="",
+        type="password",
+        placeholder="Leave blank to use Secrets key",
+    )
+    api_key = manual_api_key.strip() or secret_api_key
+else:
+    api_key = st.sidebar.text_input(
+        "Gemini API Key",
+        value="",
+        type="password",
+        help="Add GEMINI_API_KEY to Streamlit Secrets so you do not have to paste it each time.",
+    ).strip()
+
 model_name = st.sidebar.selectbox(
     "Gemini Model",
     options=["gemini-helium", "gemini-4-neon", "gemini-3.5-flash-lite"],
@@ -442,16 +504,33 @@ if selected_csv:
 
 resample_tf = st.sidebar.selectbox(
     "Resample Timeframe",
-    ["Raw (No Resample)", "5min", "15min", "30min", "1h", "4h", "1D"],
+    ["Raw (No Resample)", "5min", "15min", "30min", "1h", "2h", "4h", "1D"],
     index=0,
+)
+align_utc = st.sidebar.checkbox(
+    "Align Resample to UTC (TradingView)",
+    value=True,
+    help="Aligns 4H/1H/1D IST candles to UTC closes (e.g., 4H at 01:30, 05:30, 09:30, 13:30 IST).",
 )
 
 st.sidebar.divider()
 st.sidebar.subheader("2. IST Session Filter")
-use_session = st.sidebar.checkbox("Filter Entries by IST Session", value=True)
-col_s1, col_s2 = st.sidebar.columns(2)
-sess_start = col_s1.time_input("Start (IST)", value=dt_time(13, 30), disabled=not use_session)
-sess_end = col_s2.time_input("End (IST)", value=dt_time(23, 30), disabled=not use_session)
+preset_choice = st.sidebar.selectbox(
+    "Session Preset",
+    options=list(SESSION_PRESETS.keys()),
+    index=4,  # London + NY default
+)
+preset_enabled, preset_start, preset_end = SESSION_PRESETS[preset_choice]
+
+if preset_choice == "Custom":
+    use_session = st.sidebar.checkbox("Filter Entries by IST Session", value=True)
+    col_s1, col_s2 = st.sidebar.columns(2)
+    sess_start = col_s1.time_input("Start (IST)", value=preset_start, disabled=not use_session)
+    sess_end = col_s2.time_input("End (IST)", value=preset_end, disabled=not use_session)
+else:
+    use_session = preset_enabled
+    sess_start = preset_start
+    sess_end = preset_end
 
 st.sidebar.divider()
 st.sidebar.subheader("3. Backtest Parameters")
@@ -462,7 +541,10 @@ initial_cash = st.sidebar.number_input(
     step=100.0,
     help="With Fractional Sizing enabled, you can test BTC with realistic capital like $500–$1,000.",
 )
-commission_pct = st.sidebar.number_input("Commission (%)", min_value=0.0, value=0.06, step=0.01, format="%.3f")
+col_fee1, col_fee2 = st.sidebar.columns(2)
+commission_pct = col_fee1.number_input("Commission (%)", min_value=0.0, value=0.06, step=0.01, format="%.3f")
+slippage_pct = col_fee2.number_input("Slippage (%)", min_value=0.0, value=0.02, step=0.01, format="%.3f")
+
 exclusive_orders = st.sidebar.checkbox("Exclusive Orders (1 trade at a time)", value=True)
 use_fractional = st.sidebar.checkbox(
     "Fractional Sizing (for BTC/Crypto)",
@@ -491,18 +573,38 @@ with tab_lab:
     df = None
     if selected_csv:
         try:
-            df = load_and_prepare_csv(
+            full_df = load_and_prepare_csv(
                 str(DATA_DIR / selected_csv),
                 resample_tf,
+                align_utc,
                 use_session,
                 sess_start,
                 sess_end,
             )
-            st.caption(
-                f"Active dataset: **{selected_csv}** | **{len(df):,} bars** | "
-                f"{df.index.min()} to {df.index.max()} (IST) | "
-                f"In-session bars: **{int(df['InSession'].sum()):,}**"
-            )
+
+            min_date = full_df.index.min().date()
+            max_date = full_df.index.max().date()
+
+            st.sidebar.divider()
+            st.sidebar.subheader("4. Date Range Filter")
+            use_date_filter = st.sidebar.checkbox("Filter by Date Range", value=False)
+            if use_date_filter:
+                d_col1, d_col2 = st.sidebar.columns(2)
+                start_d = d_col1.date_input("Start Date", value=min_date, min_value=min_date, max_value=max_date)
+                end_d = d_col2.date_input("End Date", value=max_date, min_value=min_date, max_value=max_date)
+                df = full_df.loc[str(start_d):str(end_d)].copy()
+            else:
+                df = full_df
+
+            if df.empty:
+                st.warning("Selected date range has 0 bars. Widen your Start/End Date in the sidebar.")
+                df = None
+            else:
+                st.caption(
+                    f"Active dataset: **{selected_csv}** | **{len(df):,} bars** | "
+                    f"{df.index.min()} to {df.index.max()} (IST) | "
+                    f"In-session bars: **{int(df['InSession'].sum()):,}**"
+                )
         except Exception as e:
             st.error(f"Error loading CSV: {e}")
     else:
@@ -631,10 +733,38 @@ with tab_lab:
                     help="Allows simultaneous long and short positions if Exclusive Orders is off.",
                 )
 
+                p_col4, p_col5 = st.columns(2)
+                order_size_mode = p_col4.selectbox(
+                    "Order Size Type",
+                    options=[
+                        "Strategy Default (Code)",
+                        "Fixed Lots / Units",
+                        "% of Equity",
+                        "Fixed USDT / Cash",
+                    ],
+                    index=0,
+                    help="TradingView-style position sizing: Fixed Lot (e.g. 0.01 BTC), % of Equity, or Fixed Cash.",
+                )
+                default_size_val = (
+                    0.01 if order_size_mode == "Fixed Lots / Units"
+                    else 10.0 if order_size_mode == "% of Equity"
+                    else 100.0
+                )
+                order_size_val = p_col5.number_input(
+                    "Order Size / Lot Value",
+                    min_value=0.0001,
+                    value=default_size_val,
+                    step=0.01 if order_size_mode == "Fixed Lots / Units" else 1.0,
+                    format="%.4f",
+                    disabled=(order_size_mode == "Strategy Default (Code)"),
+                    help="For Fixed Lots, keep Fractional Sizing checked if using values under 1 (e.g. 0.01 BTC).",
+                )
+
         if st.button("Run Backtest", type="primary", disabled=(df is None)):
             max_attempts = 4 if (auto_fix and api_key) else 1
             current_code = edited_code
             status_box = st.empty()
+            effective_commission = (float(commission_pct) + float(slippage_pct)) / 100.0
 
             for attempt in range(1, max_attempts + 1):
                 try:
@@ -651,20 +781,51 @@ with tab_lab:
 
                     strat_cls = namespace["GeneratedStrategy"]
                     bt_cls = FractionalBacktest if (use_fractional and FractionalBacktest is not None) else Backtest
+                    frac_unit = 1 / 1e8 if (bt_cls is FractionalBacktest) else 1.0
+
                     bt_kwargs = dict(
                         cash=float(initial_cash),
-                        commission=float(commission_pct) / 100.0,
+                        commission=effective_commission,
                         exclusive_orders=exclusive_orders,
                         trade_on_close=trade_on_close,
                         margin=1.0 / float(leverage),
                         hedging=hedging,
                     )
                     if bt_cls is FractionalBacktest:
-                        bt_kwargs["fractional_unit"] = 1 / 1e8
+                        bt_kwargs["fractional_unit"] = frac_unit
+
+                    run_strat_cls = strat_cls
+                    if order_size_mode != "Strategy Default (Code)":
+                        _mode = order_size_mode
+                        _val = float(order_size_val)
+                        _unit = frac_unit
+
+                        class SizedStrategy(strat_cls):
+                            def _calc_size(self):
+                                if _mode == "% of Equity":
+                                    return min(0.9999, max(0.0001, _val / 100.0))
+                                elif _mode == "Fixed Lots / Units":
+                                    return max(1, int(round(_val / _unit)))
+                                elif _mode == "Fixed USDT / Cash":
+                                    price = float(self.data.Close[-1])
+                                    return max(1, int(_val / price)) if price > 0 else 1
+                                return None
+
+                            def buy(self, **kwargs):
+                                kwargs["size"] = self._calc_size()
+                                return super().buy(**kwargs)
+
+                            def sell(self, **kwargs):
+                                kwargs["size"] = self._calc_size()
+                                return super().sell(**kwargs)
+
+                        run_strat_cls = SizedStrategy
+
+                    valid_params = {k: v for k, v in strategy_params.items() if hasattr(run_strat_cls, k)}
 
                     with st.spinner(f"Running backtest (attempt {attempt}/{max_attempts})..."):
-                        bt = bt_cls(df, strat_cls, **bt_kwargs)
-                        stats = bt.run(**strategy_params)
+                        bt = bt_cls(df, run_strat_cls, **bt_kwargs)
+                        stats = bt.run(**valid_params)
 
                     st.session_state["strategy_code"] = current_code
                     st.session_state["last_stats"] = stats
