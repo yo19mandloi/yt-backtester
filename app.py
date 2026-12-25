@@ -256,39 +256,24 @@ def ai_fix_strategy_code(
         if use_session
         else "No session filter required."
     )
-    prompt = f"""
-The following Backtesting.py `GeneratedStrategy` class threw an error during execution. Fix the bug while strictly preserving the trading rules.
-
-Trading Rules:
-\"\"\"{rules}\"\"\"
-
-Broken Code:
-```python
-{broken_code}
-You are an expert Python quantitative developer specialising in the `backtesting` (Backtesting.py) library.
-Convert the approved trading rules below into a single, clean, runnable Python `Strategy` subclass named `GeneratedStrategy`.
-
-Approved Rules:
-\"\"\"{rules}\"\"\"
-
-STRICT TECHNICAL REQUIREMENTS:
-1. Output ONLY valid Python code inside a single ```python ... ``` block. Do NOT include example `Backtest(...)` runner code or `print()` statements.
-2. The class MUST be named `GeneratedStrategy` and inherit from `Strategy`.
-3. Already imported in scope: `Strategy`, `crossover`, `pd` (pandas), `np` (numpy). Do NOT import `talib`, `pandas_ta`, or any external library. Write indicator calculations (EMA, SMA, RSI, ATR, MACD, etc.) directly using `pandas` or `numpy`.
-4. All indicators registered with `self.I(...)` must return a 1D numpy array or pandas Series of the exact same length as `self.data`.
-5. Avoid lookahead bias: only reference closed/current bar values (`[-1]`, `[-2]`, etc.). If the strategy uses a higher timeframe (e.g., 4H on a 15m chart), resample `self.data.df` cleanly inside `init()`, shift by 1 completed bar so there is NO repainting, and `.reindex(self.data.df.index, method='ffill')`.
-{session_instruction}
-7. For `self.buy(...)` and `self.sell(...)`, ensure `sl` and `tp` are strictly valid floats:
-   - For `buy`: `sl < current_close < tp`
-   - For `sell`: `tp < current_close < sl`
-   Guard against invalid/NaN prices before placing orders.
-8. Keep position sizing simple (omit `size` to use default, or use a class parameter `size = 0.1` only if appropriate).
-9. Expose key numeric inputs (like `rr_ratio`, `atr_period`, `ema_len`) as class attributes on `GeneratedStrategy` for easy tweaking.
-"""
-    response = client.models.generate_content(model=model, contents=prompt)
-    if not response.text:
-        raise ValueError("Gemini returned no strategy code.")
-    return extract_python_code(response.text)
+    fence = "`" * 3
+    prompt = (
+        "The following Backtesting.py `GeneratedStrategy` class threw an error during execution. "
+        "Fix the bug while strictly preserving the trading rules.\n\n"
+        f"Trading Rules:\n{rules}\n\n"
+        f"Broken Code:\n{fence}python\n{broken_code}\n{fence}\n\n"
+        f"Exact Error Traceback:\n{error_msg}\n\n"
+        "STRICT RULES:\n"
+        f"1. Return ONLY the complete, fixed Python code inside a single {fence}python ... {fence} block.\n"
+        "2. Keep the class name `GeneratedStrategy(Strategy)`.\n"
+        "3. Do NOT import external libraries (`talib`, `pandas_ta`, etc.). Only `Strategy`, `crossover`, `pd`, `np` are in scope.\n"
+        "4. Use lowercase pandas resample frequencies ('4h', '1h', '15min', '5min') — NEVER uppercase 'H', 'T', or 'S'.\n"
+        "5. NEVER pass Pine Script arguments like `comment`, `id`, or `qty` to `self.buy()` or `self.sell()`. Only use `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
+        "6. Ensure `sl` and `tp` are valid floats (buy: `sl < close < tp`; sell: `tp < close < sl`) and guard against `NaN`.\n"
+        f"7. {session_note}\n"
+    )
+    resp = client.models.generate_content(model=model, contents=prompt)
+    return extract_python_code(resp.text)
 
 
 def ai_audit_results(
