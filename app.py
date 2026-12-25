@@ -1,9 +1,9 @@
-import os
 import io
-import zipfile
+import os
 import re
 import tempfile
 import traceback
+import zipfile
 from datetime import datetime, time as dt_time
 from pathlib import Path
 
@@ -12,32 +12,36 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 from backtesting import Backtest, Strategy
-import traceback
 from backtesting.lib import crossover
+from google import genai
+from youtube_transcript_api import YouTubeTranscriptApi
 
 try:
     from backtesting.lib import FractionalBacktest
 except ImportError:
     FractionalBacktest = None
-from google import genai
-from youtube_transcript_api import YouTubeTranscriptApi
 
+# ==========================================
+# CONFIG & DIRECTORIES
+# ==========================================
 st.set_page_config(page_title="YouTube-to-Backtest Studio", layout="wide")
 
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
 HISTORY_FILE = Path("backtest_history.csv")
 
-
+# ==========================================
+# HELPER FUNCTIONS
+# ==========================================
 def get_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
 def extract_video_id(url: str) -> str | None:
     patterns = [
-        r"(?:v=|/)([0-9A-Za-z_-]{11}).*",
-        r"youtu\.be/([0-9A-Za-z_-]{11})",
-        r"youtube\.com/shorts/([0-9A-Za-z_-]{11})",
+        r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
+        r"youtu\.be\/([0-9A-Za-z_-]{11})",
+        r"youtube\.com\/shorts\/([0-9A-Za-z_-]{11})",
     ]
     for pattern in patterns:
         match = re.search(pattern, url.strip())
@@ -56,9 +60,7 @@ def fetch_youtube_transcript(url: str) -> str:
         fetched = ytt_api.fetch(video_id, languages=["en", "hi"])
     except Exception:
         transcript_list = ytt_api.list(video_id)
-        first_track = next(iter(transcript_list), None)
-        if first_track is None:
-            raise ValueError("No transcript tracks are available for this video.")
+        first_track = next(iter(transcript_list))
         fetched = first_track.fetch()
 
     raw = fetched.to_raw_data()
@@ -66,31 +68,30 @@ def fetch_youtube_transcript(url: str) -> str:
 
 
 def extract_python_code(text: str) -> str:
-    match = re.search(r"```python\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    fence = "`" * 3
+    match = re.search(rf"{fence}python\s*(.*?){fence}", text, re.DOTALL | re.IGNORECASE)
     if match:
         return match.group(1).strip()
-    match = re.search(r"```\s*(.*?)```", text, re.DOTALL)
+    match = re.search(rf"{fence}\s*(.*?){fence}", text, re.DOTALL)
     if match:
         return match.group(1).strip()
     return text.strip()
 
 
-@st.cache_data(show_spinner=False)
 def read_single_ohlcv(file_obj) -> pd.DataFrame:
     name = file_obj.name.lower()
     raw_bytes = file_obj.getvalue()
 
-    # Agar .zip file hai to andar se .csv nikal lein
     if name.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
             if not csv_names:
-                raise ValueError(f"{file_obj.name} ke andar koi CSV file nahi mili.")
+                raise ValueError(f"No CSV file found inside {file_obj.name}.")
             raw_bytes = zf.read(csv_names[0])
 
     df = pd.read_csv(io.BytesIO(raw_bytes))
 
-    # Purani Binance CSVs (jisme header row nahi hoti) handle karein
+    # Handle older headerless Binance CSVs
     if str(df.columns[0]).strip().isdigit():
         df = pd.read_csv(io.BytesIO(raw_bytes), header=None).iloc[:, :6]
         df.columns = ["time", "Open", "High", "Low", "Close", "Volume"]
@@ -117,6 +118,9 @@ def read_single_ohlcv(file_obj) -> pd.DataFrame:
     if "Volume" not in df.columns:
         df["Volume"] = 0.0
     return df[["time", "Open", "High", "Low", "Close", "Volume"]]
+
+
+@st.cache_data(show_spinner=False)
 def load_and_prepare_csv(
     filepath: str,
     resample_tf: str,
@@ -125,23 +129,18 @@ def load_and_prepare_csv(
     sess_end: dt_time,
 ) -> pd.DataFrame:
     df = pd.read_csv(filepath)
-    df.columns = [column.strip() for column in df.columns]
+    df.columns = [c.strip() for c in df.columns]
 
     time_col = next(
-        (column for column in df.columns if column.lower() in ("time", "date", "datetime", "timestamp","open_time")),
+        (c for c in df.columns if c.lower() in ("time", "open_time", "date", "datetime", "timestamp")),
         None,
     )
     if time_col is None:
-        raise ValueError("CSV must contain a 'time', 'date', 'datetime', or 'timestamp' column.")
-    if df.empty:
-        raise ValueError("CSV contains no data rows.")
+        raise ValueError("CSV must contain a 'time', 'open_time', 'date', 'datetime', or 'timestamp' column.")
 
     if pd.api.types.is_numeric_dtype(df[time_col]):
-        first_timestamp = df[time_col].dropna()
-        if first_timestamp.empty:
-            raise ValueError(f"Timestamp column '{time_col}' contains no valid values.")
-        unit = "ms" if first_timestamp.iloc[0] > 1e11 else "s"
-        dt_index = pd.to_datetime(df[time_col], unit=unit, utc=True, errors="coerce")
+        unit = "ms" if df[time_col].iloc[0] > 1e11 else "s"
+        dt_index = pd.to_datetime(df[time_col], unit=unit, utc=True)
     else:
         dt_index = pd.to_datetime(df[time_col], utc=True, errors="coerce")
 
@@ -152,34 +151,34 @@ def load_and_prepare_csv(
     df = df[~df.index.isna()].sort_index()
 
     col_map = {}
-    for column in df.columns:
-        normalized = column.lower()
-        if normalized in ("open", "high", "low", "close", "volume"):
-            col_map[column] = normalized.title()
+    for c in df.columns:
+        cl = c.lower()
+        if cl == "open":
+            col_map[c] = "Open"
+        elif cl == "high":
+            col_map[c] = "High"
+        elif cl == "low":
+            col_map[c] = "Low"
+        elif cl == "close":
+            col_map[c] = "Close"
+        elif cl == "volume":
+            col_map[c] = "Volume"
 
     df = df.rename(columns=col_map)
     required = ["Open", "High", "Low", "Close"]
-    missing = [column for column in required if column not in df.columns]
+    missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError(f"CSV is missing required columns: {', '.join(missing)}")
+
     if "Volume" not in df.columns:
         df["Volume"] = 0.0
 
-    df = df[["Open", "High", "Low", "Close", "Volume"]]
-    df = df.apply(pd.to_numeric, errors="coerce").dropna()
+    df = df[["Open", "High", "Low", "Close", "Volume"]].apply(pd.to_numeric, errors="coerce").dropna()
 
     if resample_tf != "Raw (No Resample)":
         df = (
             df.resample(resample_tf)
-            .agg(
-                {
-                    "Open": "first",
-                    "High": "max",
-                    "Low": "min",
-                    "Close": "last",
-                    "Volume": "sum",
-                }
-            )
+            .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
             .dropna()
         )
 
@@ -204,6 +203,9 @@ def save_to_history(record: dict) -> None:
         row_df.to_csv(HISTORY_FILE, index=False)
 
 
+# ==========================================
+# GEMINI PROMPTS
+# ==========================================
 def ai_extract_rules(client: genai.Client, model: str, transcript: str, url: str) -> str:
     prompt = f"""
 You are a quantitative trading analyst. Read the following YouTube video transcript and extract the trading strategy into a strict, objective, backtestable specification.
@@ -226,15 +228,12 @@ Output in clean Markdown with these exact sections:
 
 If the transcript is in Hindi or Hinglish, translate and present the rules clearly in English.
 """
-    response = client.models.generate_content(model=model, contents=prompt)
-    if not response.text:
-        raise ValueError("Gemini returned no strategy rules.")
-    return response.text
+    resp = client.models.generate_content(model=model, contents=prompt)
+    return resp.text
 
 
-def ai_generate_strategy_code(
-    client: genai.Client, model: str, rules: str, use_session: bool
-) -> str:
+def ai_generate_strategy_code(client: genai.Client, model: str, rules: str, use_session: bool) -> str:
+    fence = "`" * 3
     session_instruction = (
         "6. IST Session Filter: The DataFrame contains a column `InSession` (1 = inside active IST session, 0 = outside). "
         "Check `if self.data.InSession[-1] == 1:` before opening any new trade. Existing trades may still hit SL/TP outside the session."
@@ -242,7 +241,30 @@ def ai_generate_strategy_code(
         else "6. Trade 24/7 (no session filter required)."
     )
 
-    prompt = f"""
+    prompt = (
+        "You are an expert Python quantitative developer specialising in the `backtesting` (Backtesting.py) library.\n"
+        "Convert the approved trading rules below into a single, clean, runnable Python `Strategy` subclass named `GeneratedStrategy`.\n\n"
+        f"Approved Rules:\n{rules}\n\n"
+        "STRICT TECHNICAL REQUIREMENTS:\n"
+        f"1. Output ONLY valid Python code inside a single {fence}python ... {fence} block. Do NOT include example `Backtest(...)` runner code or `print()` statements.\n"
+        "2. The class MUST be named `GeneratedStrategy` and inherit from `Strategy`.\n"
+        "3. Already imported in scope: `Strategy`, `crossover`, `pd` (pandas), `np` (numpy). Do NOT import `talib`, `pandas_ta`, or any external library. Write indicator calculations directly using `pandas` or `numpy`.\n"
+        "4. All indicators registered with `self.I(...)` must return a 1D numpy array or pandas Series of the exact same length as `self.data`.\n"
+        "5. Avoid lookahead bias: only reference closed/current bar values (`[-1]`, `[-2]`, etc.). If the strategy uses a higher timeframe (e.g., 4H on a 15m chart), resample `self.data.df` cleanly inside `init()`, shift by 1 completed bar so there is NO repainting, and `.reindex(self.data.df.index, method='ffill')`.\n"
+        f"{session_instruction}\n"
+        "7. For `self.buy(...)` and `self.sell(...)`, ensure `sl` and `tp` are strictly valid floats:\n"
+        "   - For `buy`: `sl < current_close < tp`\n"
+        "   - For `sell`: `tp < current_close < sl`\n"
+        "   Guard against invalid/NaN prices before placing orders.\n"
+        "8. Keep position sizing simple (omit `size` to use default, or use a class parameter `size = 0.1` only if appropriate).\n"
+        "9. Expose key numeric inputs (like `rr_ratio`, `atr_period`, `ema_len`) as class attributes on `GeneratedStrategy` for easy tweaking.\n"
+        "10. When resampling with pandas, always use lowercase frequency strings (e.g., '4h', '1h', '15min', '5min') — NEVER uppercase 'H', 'T', or 'S'.\n"
+        "11. NEVER pass Pine Script arguments like 'comment', 'id', or 'qty' to `self.buy()` or `self.sell()`. Only use valid Backtesting.py parameters: `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
+    )
+    resp = client.models.generate_content(model=model, contents=prompt)
+    return extract_python_code(resp.text)
+
+
 def ai_fix_strategy_code(
     client: genai.Client,
     model: str,
@@ -251,12 +273,12 @@ def ai_fix_strategy_code(
     error_msg: str,
     use_session: bool,
 ) -> str:
+    fence = "`" * 3
     session_note = (
         "Keep the `if self.data.InSession[-1] == 1:` check before opening new trades."
         if use_session
         else "No session filter required."
     )
-    fence = "`" * 3
     prompt = (
         "The following Backtesting.py `GeneratedStrategy` class threw an error during execution. "
         "Fix the bug while strictly preserving the trading rules.\n\n"
@@ -276,11 +298,7 @@ def ai_fix_strategy_code(
     return extract_python_code(resp.text)
 
 
-def ai_audit_results(
-    client: genai.Client, model: str, rules: str, stats_dict: dict, trades_sample: str
-) -> str:
-    prompt = f"""
-    def ai_audit_results(client: genai.Client, model: str, rules: str, stats_dict: dict, trades_sample: str) -> str:
+def ai_audit_results(client: genai.Client, model: str, rules: str, stats_dict: dict, trades_sample: str) -> str:
     prompt = f"""
 You are a candid quantitative trading reviewer. Analyse the backtest results below and give a practical profitability verdict and concrete improvement suggestions.
 
@@ -301,12 +319,13 @@ Provide:
 
 Keep it concise, direct, and grounded in the numbers.
 """
-    response = client.models.generate_content(model=model, contents=prompt)
-    if not response.text:
-        raise ValueError("Gemini returned no audit.")
-    return response.text
+    resp = client.models.generate_content(model=model, contents=prompt)
+    return resp.text
 
 
+# ==========================================
+# SESSION STATE INIT
+# ==========================================
 for key, default in {
     "transcript": "",
     "extracted_rules": "",
@@ -319,8 +338,11 @@ for key, default in {
     if key not in st.session_state:
         st.session_state[key] = default
 
-
+# ==========================================
+# SIDEBAR: API, DATA VAULT & SETTINGS
+# ==========================================
 st.sidebar.title("Settings & Data Vault")
+
 api_key = st.sidebar.text_input(
     "Gemini API Key",
     value=os.getenv("GEMINI_API_KEY", ""),
@@ -329,9 +351,9 @@ api_key = st.sidebar.text_input(
 )
 model_name = st.sidebar.selectbox(
     "Gemini Model",
-    options=["gemini-3.5-flash-lite"],
+    options=["gemini-helium", "gemini-4-neon", "gemini-3.5-flash-lite"],
     index=0,
-    help="Choose the Gemini model used for rule extraction, code generation, and audits.",
+    help="gemini-helium: balanced & fast | gemini-4-neon: deeper coding logic | gemini-3.5-flash-lite: lowest cost",
 )
 
 st.sidebar.divider()
@@ -340,7 +362,7 @@ uploaded_files = st.sidebar.file_uploader(
     "Upload 1 or multiple CSV / ZIP files",
     type=["csv", "zip"],
     accept_multiple_files=True,
-    help="Binance ki multiple monthly .zip ya .csv files ek saath select kar sakte hain.",
+    help="You can select multiple Binance monthly .zip or .csv files at once.",
 )
 
 if uploaded_files:
@@ -353,7 +375,7 @@ if uploaded_files:
 
     if st.sidebar.button("Merge & Save Dataset", use_container_width=True, type="primary"):
         try:
-            with st.spinner("Files merge aur clean ho rahi hain..."):
+            with st.spinner("Merging and cleaning files..."):
                 frames = [read_single_ohlcv(f) for f in uploaded_files]
                 merged_df = pd.concat(frames, ignore_index=True)
                 merged_df = merged_df.drop_duplicates(subset=["time"]).sort_values("time")
@@ -369,12 +391,20 @@ if uploaded_files:
         except Exception as e:
             st.sidebar.error(f"Merge failed: {e}")
 
-saved_csvs = sorted(path.name for path in DATA_DIR.glob("*.csv"))
+saved_csvs = sorted([f.name for f in DATA_DIR.glob("*.csv")])
 selected_csv = st.sidebar.selectbox("Select Saved Dataset", saved_csvs) if saved_csvs else None
 
-if selected_csv and st.sidebar.button("Delete Selected CSV", use_container_width=True):
-    (DATA_DIR / selected_csv).unlink(missing_ok=True)
-    st.rerun()
+if selected_csv:
+    st.sidebar.download_button(
+        "Download Selected CSV",
+        data=(DATA_DIR / selected_csv).read_bytes(),
+        file_name=selected_csv,
+        mime="text/csv",
+        use_container_width=True,
+    )
+    if st.sidebar.button("Delete Selected CSV", use_container_width=True):
+        (DATA_DIR / selected_csv).unlink(missing_ok=True)
+        st.rerun()
 
 resample_tf = st.sidebar.selectbox(
     "Resample Timeframe",
@@ -393,25 +423,23 @@ st.sidebar.divider()
 st.sidebar.subheader("3. Backtest Parameters")
 initial_cash = st.sidebar.number_input(
     "Initial Capital",
-    min_value=100.0,
-    value=100000.0,
-    step=1000.0,
-    help="For standard Backtesting.py, ensure capital is >= 1 unit of the asset price.",
+    min_value=10.0,
+    value=1000.0,
+    step=100.0,
+    help="With Fractional Sizing enabled, you can test BTC with realistic capital like $500–$1,000.",
 )
-commission_pct = st.sidebar.number_input(
-    "Commission (%)", min_value=0.0, value=0.06, step=0.01, format="%.3f"
-)
+commission_pct = st.sidebar.number_input("Commission (%)", min_value=0.0, value=0.06, step=0.01, format="%.3f")
 exclusive_orders = st.sidebar.checkbox("Exclusive Orders (1 trade at a time)", value=True)
 use_fractional = st.sidebar.checkbox(
     "Fractional Sizing (for BTC/Crypto)",
     value=True,
     disabled=(FractionalBacktest is None),
-    help="Allows testing BTC with small capital like $500–$1,000 instead of needing $100k+ for 1 whole unit.",
+    help="Allows testing BTC with small capital instead of needing $100k+ for 1 whole unit.",
 )
 auto_fix = st.sidebar.checkbox(
     "Auto-Fix Code Errors (up to 3x)",
     value=True,
-    help="Agar run karte waqt error aaye, to app khud Gemini se code repair karwa kar dobara run karega.",
+    help="Automatically sends Backtesting.py errors back to Gemini to repair and re-run.",
 )
 render_plot = st.sidebar.checkbox(
     "Render Interactive Bokeh Chart",
@@ -419,6 +447,9 @@ render_plot = st.sidebar.checkbox(
     help="Uncheck for very large datasets (>50k bars) to speed up loading.",
 )
 
+# ==========================================
+# MAIN INTERFACE
+# ==========================================
 st.title("YouTube-to-Backtest Studio")
 tab_lab, tab_history = st.tabs(["Strategy Lab", "Saved History"])
 
@@ -438,16 +469,14 @@ with tab_lab:
                 f"{df.index.min()} to {df.index.max()} (IST) | "
                 f"In-session bars: **{int(df['InSession'].sum()):,}**"
             )
-        except Exception as error:
-            st.error(f"Error loading CSV: {error}")
+        except Exception as e:
+            st.error(f"Error loading CSV: {e}")
     else:
-        st.info("Upload a TradingView OHLCV CSV in the sidebar to begin.")
+        st.info("Upload a TradingView OHLCV CSV or Binance ZIP files in the sidebar to begin.")
 
+    # --- STEP 1: YOUTUBE URL ---
     st.subheader("Step 1: Fetch YouTube Strategy")
-    yt_url = st.text_input(
-        "YouTube Video or Shorts URL",
-        placeholder="https://www.youtube.com/shorts/...",
-    )
+    yt_url = st.text_input("YouTube Video or Shorts URL", placeholder="https://www.youtube.com/shorts/...")
 
     with st.expander("Or paste transcript manually (if captions are disabled/blocked)"):
         manual_transcript = st.text_area("Manual Transcript", height=120)
@@ -458,30 +487,28 @@ with tab_lab:
         else:
             try:
                 with st.spinner("Fetching transcript..."):
-                    transcript = (
-                        manual_transcript.strip()
-                        if manual_transcript.strip()
-                        else fetch_youtube_transcript(yt_url)
-                    )
+                    if manual_transcript.strip():
+                        transcript = manual_transcript.strip()
+                    else:
+                        transcript = fetch_youtube_transcript(yt_url)
                     st.session_state["transcript"] = transcript
 
                 with st.spinner("Extracting rules with Gemini..."):
                     client = get_gemini_client(api_key)
-                    rules = ai_extract_rules(
-                        client, model_name, transcript, yt_url or "Manual Transcript"
-                    )
+                    rules = ai_extract_rules(client, model_name, transcript, yt_url or "Manual Transcript")
                     st.session_state["extracted_rules"] = rules
                     st.session_state["strategy_code"] = ""
                     st.session_state["last_stats"] = None
                     st.session_state["ai_verdict"] = ""
                 st.success("Rules extracted! Review and approve them below.")
-            except Exception as error:
-                st.error(f"Extraction failed: {error}")
+            except Exception as e:
+                st.error(f"Extraction failed: {e}")
 
     if st.session_state["transcript"]:
         with st.expander("View Raw Transcript"):
             st.write(st.session_state["transcript"])
 
+    # --- STEP 2: REVIEW & GENERATE CODE ---
     if st.session_state["extracted_rules"]:
         st.divider()
         st.subheader("Step 2: Review & Approve Rules")
@@ -496,21 +523,17 @@ with tab_lab:
             try:
                 with st.spinner("Writing Python strategy code..."):
                     client = get_gemini_client(api_key)
-                    code = ai_generate_strategy_code(
-                        client, model_name, edited_rules, use_session
-                    )
+                    code = ai_generate_strategy_code(client, model_name, edited_rules, use_session)
                     st.session_state["strategy_code"] = code
                 st.success("Strategy code generated! Inspect it below before running.")
-            except Exception as error:
-                st.error(f"Code generation failed: {error}")
+            except Exception as e:
+                st.error(f"Code generation failed: {e}")
 
+    # --- STEP 3: INSPECT & RUN BACKTEST ---
     if st.session_state["strategy_code"]:
         st.divider()
         st.subheader("Step 3: Inspect Code & Run Backtest")
-        st.caption(
-            "Security note: This executes AI-generated Python code locally. "
-            "Review the code before running it."
-        )
+        st.caption("Security note: This executes AI-generated Python code locally. Always glance through it before running.")
         edited_code = st.text_area(
             "Generated Strategy Class (Editable):",
             value=st.session_state["strategy_code"],
@@ -518,11 +541,10 @@ with tab_lab:
         )
         st.session_state["strategy_code"] = edited_code
 
-if st.button("Run Backtest", type="primary", disabled=(df is None)):
-            max_attempts = 4 if (auto_fix and api_key) else 1  # 1 initial + up to 3 auto-fixes
+        if st.button("Run Backtest", type="primary", disabled=(df is None)):
+            max_attempts = 4 if (auto_fix and api_key) else 1
             current_code = edited_code
             status_box = st.empty()
-            succeeded = False
 
             for attempt in range(1, max_attempts + 1):
                 try:
@@ -545,7 +567,7 @@ if st.button("Run Backtest", type="primary", disabled=(df is None)):
                         exclusive_orders=exclusive_orders,
                     )
                     if bt_cls is FractionalBacktest:
-                        bt_kwargs["fractional_unit"] = 1 / 1e8  # Satoshi-level precision for BTC
+                        bt_kwargs["fractional_unit"] = 1 / 1e8
 
                     with st.spinner(f"Running backtest (attempt {attempt}/{max_attempts})..."):
                         bt = bt_cls(df, strat_cls, **bt_kwargs)
@@ -583,14 +605,13 @@ if st.button("Run Backtest", type="primary", disabled=(df is None)):
                         st.success(f"Auto-fixed after {attempt - 1} retry(s)! Backtest completed and saved.")
                     else:
                         st.success("Backtest completed and saved to history!")
-                    succeeded = True
                     break
 
                 except Exception as e:
                     err_trace = traceback.format_exc()
                     if attempt < max_attempts:
                         status_box.warning(
-                            f"Attempt {attempt} failed: `{e}` — Gemini se auto-fix karwa rahe hain ({attempt}/{max_attempts - 1})..."
+                            f"Attempt {attempt} failed: `{e}` — auto-fixing with Gemini ({attempt}/{max_attempts - 1})..."
                         )
                         try:
                             client = get_gemini_client(api_key)
@@ -610,6 +631,7 @@ if st.button("Run Backtest", type="primary", disabled=(df is None)):
                         status_box.empty()
                         st.error(f"Backtest execution failed after {attempt} attempt(s): {e}")
 
+    # --- RESULTS & AI AUDIT ---
     if st.session_state["last_stats"] is not None:
         stats = st.session_state["last_stats"]
         trades_df = st.session_state["last_trades"]
@@ -620,16 +642,8 @@ if st.button("Run Backtest", type="primary", disabled=(df is None)):
         c1, c2, c3, c4, c5, c6 = st.columns(6)
         c1.metric("Net Return", f"{stats['Return [%]']:.2f}%")
         c2.metric("Buy & Hold", f"{stats['Buy & Hold Return [%]']:.2f}%")
-        c3.metric(
-            "Win Rate",
-            f"{stats['Win Rate [%]']:.1f}%" if pd.notna(stats["Win Rate [%]"]) else "N/A",
-        )
-        c4.metric(
-            "Profit Factor",
-            f"{stats['Profit Factor']:.2f}"
-            if pd.notna(stats["Profit Factor"])
-            else "N/A",
-        )
+        c3.metric("Win Rate", f"{stats['Win Rate [%]']:.1f}%" if pd.notna(stats["Win Rate [%]"]) else "N/A")
+        c4.metric("Profit Factor", f"{stats['Profit Factor']:.2f}" if pd.notna(stats["Profit Factor"]) else "N/A")
         c5.metric("Max Drawdown", f"{stats['Max. Drawdown [%]']:.2f}%")
         c6.metric("# Trades", f"{int(stats['# Trades'])}")
 
@@ -637,7 +651,7 @@ if st.button("Run Backtest", type="primary", disabled=(df is None)):
             components.html(st.session_state["last_plot_html"], height=650, scrolling=True)
 
         with st.expander("Full Stats Table"):
-            display_stats = {key: str(value) for key, value in stats.items() if not key.startswith("_")}
+            display_stats = {k: str(v) for k, v in stats.items() if not k.startswith("_")}
             st.table(pd.DataFrame(display_stats.items(), columns=["Metric", "Value"]))
 
         with st.expander(f"Trade Log ({len(trades_df)} trades)"):
@@ -651,34 +665,16 @@ if st.button("Run Backtest", type="primary", disabled=(df is None)):
 
         st.subheader("AI Profitability Verdict & Suggestions")
         if st.button("Generate AI Audit", disabled=not api_key):
-            try:
-                with st.spinner("Analysing metrics and trades..."):
-                    client = get_gemini_client(api_key)
-                    clean_stats = {
-                        key: (
-                            round(float(value), 4)
-                            if isinstance(value, (int, float, np.floating))
-                            and pd.notna(value)
-                            else str(value)
-                        )
-                        for key, value in stats.items()
-                        if not key.startswith("_")
-                    }
-                    sample_csv = (
-                        trades_df.head(15).to_csv(index=False)
-                        if not trades_df.empty
-                        else "No trades executed."
-                    )
-                    verdict = ai_audit_results(
-                        client,
-                        model_name,
-                        st.session_state["extracted_rules"],
-                        clean_stats,
-                        sample_csv,
-                    )
-                    st.session_state["ai_verdict"] = verdict
-            except Exception as error:
-                st.error(f"AI audit failed: {error}")
+            with st.spinner("Analysing metrics and trades..."):
+                client = get_gemini_client(api_key)
+                clean_stats = {
+                    k: (round(float(v), 4) if isinstance(v, (int, float, np.floating)) and pd.notna(v) else str(v))
+                    for k, v in stats.items()
+                    if not k.startswith("_")
+                }
+                sample_csv = trades_df.head(15).to_csv(index=False) if not trades_df.empty else "No trades executed."
+                verdict = ai_audit_results(client, model_name, st.session_state["extracted_rules"], clean_stats, sample_csv)
+                st.session_state["ai_verdict"] = verdict
 
         if st.session_state["ai_verdict"]:
             st.markdown(st.session_state["ai_verdict"])
