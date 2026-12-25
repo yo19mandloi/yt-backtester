@@ -535,6 +535,11 @@ def compare_trades(py_trades: pd.DataFrame, tv_trades: pd.DataFrame, price_tol_p
 def save_to_history(record: dict) -> None:
     row_df = pd.DataFrame([record])
     if HISTORY_FILE.exists():
-        row_df.to_csv(HISTORY_FILE, mode="a", header=False, index=False)
-    else:
-        row_df.to_csv(HISTORY_FILE, index=False)
+        try:
+            existing_df = pd.read_csv(HISTORY_FILE, on_bad_lines="skip")
+            combined = pd.concat([existing_df, row_df], ignore_index=True)
+            combined.to_csv(HISTORY_FILE, index=False)
+            return
+        except Exception:
+            pass
+    row_df.to_csv(HISTORY_FILE, index=False)
