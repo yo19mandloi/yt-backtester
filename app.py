@@ -1,4 +1,6 @@
 import os
+import io
+import zipfile
 import re
 import tempfile
 from datetime import datetime, time as dt_time
@@ -67,6 +69,47 @@ def extract_python_code(text: str) -> str:
 
 
 @st.cache_data(show_spinner=False)
+def read_single_ohlcv(file_obj) -> pd.DataFrame:
+    name = file_obj.name.lower()
+    raw_bytes = file_obj.getvalue()
+
+    # Agar .zip file hai to andar se .csv nikal lein
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+            if not csv_names:
+                raise ValueError(f"{file_obj.name} ke andar koi CSV file nahi mili.")
+            raw_bytes = zf.read(csv_names[0])
+
+    df = pd.read_csv(io.BytesIO(raw_bytes))
+
+    # Purani Binance CSVs (jisme header row nahi hoti) handle karein
+    if str(df.columns[0]).strip().isdigit():
+        df = pd.read_csv(io.BytesIO(raw_bytes), header=None).iloc[:, :6]
+        df.columns = ["time", "Open", "High", "Low", "Close", "Volume"]
+        return df
+
+    df.columns = [c.strip() for c in df.columns]
+    rename_map = {}
+    for c in df.columns:
+        cl = c.lower()
+        if cl in ("time", "open_time", "date", "datetime", "timestamp"):
+            rename_map[c] = "time"
+        elif cl == "open":
+            rename_map[c] = "Open"
+        elif cl == "high":
+            rename_map[c] = "High"
+        elif cl == "low":
+            rename_map[c] = "Low"
+        elif cl == "close":
+            rename_map[c] = "Close"
+        elif cl == "volume":
+            rename_map[c] = "Volume"
+
+    df = df.rename(columns=rename_map)
+    if "Volume" not in df.columns:
+        df["Volume"] = 0.0
+    return df[["time", "Open", "High", "Low", "Close", "Volume"]]
 def load_and_prepare_csv(
     filepath: str,
     resample_tf: str,
@@ -78,7 +121,7 @@ def load_and_prepare_csv(
     df.columns = [column.strip() for column in df.columns]
 
     time_col = next(
-        (column for column in df.columns if column.lower() in ("time", "date", "datetime", "timestamp")),
+        (column for column in df.columns if column.lower() in ("time", "date", "datetime", "timestamp","open_time")),
         None,
     )
     if time_col is None:
@@ -277,11 +320,38 @@ model_name = st.sidebar.selectbox(
 
 st.sidebar.divider()
 st.sidebar.subheader("1. Local CSV Data Vault")
-uploaded_file = st.sidebar.file_uploader("Upload OHLCV CSV (saved permanently)", type=["csv"])
-if uploaded_file is not None:
-    save_path = DATA_DIR / Path(uploaded_file.name).name
-    save_path.write_bytes(uploaded_file.getbuffer())
-    st.sidebar.success(f"Saved: {save_path.name}")
+uploaded_files = st.sidebar.file_uploader(
+    "Upload 1 or multiple CSV / ZIP files",
+    type=["csv", "zip"],
+    accept_multiple_files=True,
+    help="Binance ki multiple monthly .zip ya .csv files ek saath select kar sakte hain.",
+)
+
+if uploaded_files:
+    default_name = (
+        Path(uploaded_files[0].name).stem
+        if len(uploaded_files) == 1
+        else f"merged_{len(uploaded_files)}_files"
+    )
+    save_name = st.sidebar.text_input("Save dataset as", value=default_name)
+
+    if st.sidebar.button("Merge & Save Dataset", use_container_width=True, type="primary"):
+        try:
+            with st.spinner("Files merge aur clean ho rahi hain..."):
+                frames = [read_single_ohlcv(f) for f in uploaded_files]
+                merged_df = pd.concat(frames, ignore_index=True)
+                merged_df = merged_df.drop_duplicates(subset=["time"]).sort_values("time")
+
+                clean_name = save_name.strip() or "merged_dataset"
+                if not clean_name.lower().endswith(".csv"):
+                    clean_name += ".csv"
+
+                save_path = DATA_DIR / clean_name
+                merged_df.to_csv(save_path, index=False)
+            st.sidebar.success(f"Saved: {clean_name} ({len(merged_df):,} bars)")
+            st.rerun()
+        except Exception as e:
+            st.sidebar.error(f"Merge failed: {e}")
 
 saved_csvs = sorted(path.name for path in DATA_DIR.glob("*.csv"))
 selected_csv = st.sidebar.selectbox("Select Saved Dataset", saved_csvs) if saved_csvs else None
