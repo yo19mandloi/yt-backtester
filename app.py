@@ -53,6 +53,258 @@ from prompts import (
 # ==========================================
 st.set_page_config(page_title="Strategy Lab Pro | Sub-Bar Quant Backtester", layout="wide")
 
+# ==========================================
+# INSTITUTIONAL AI QUANT DASHBOARD THEME
+# ==========================================
+def inject_pro_dashboard_theme() -> None:
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+        :root {
+            --bg-canvas: #070B14;
+            --bg-sidebar: #0B1120;
+            --bg-surface: #0E1626;
+            --bg-card: linear-gradient(180deg, rgba(17, 26, 46, 0.94) 0%, rgba(11, 17, 32, 0.98) 100%);
+            --border-subtle: rgba(148, 163, 184, 0.14);
+            --border-accent: rgba(16, 185, 129, 0.42);
+            --text-primary: #E6EDF7;
+            --text-muted: #94A3B8;
+            --accent-emerald: #10B981;
+            --accent-cyan: #38BDF8;
+            --accent-rose: #F43F5E;
+        }
+
+        html, body, [class*="css"] {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            color: var(--text-primary);
+        }
+
+        .stApp {
+            background-color: var(--bg-canvas);
+            background-image:
+                radial-gradient(ellipse 80% 35% at 50% -8%, rgba(16, 185, 129, 0.11), transparent 60%),
+                radial-gradient(ellipse 50% 30% at 88% 0%, rgba(56, 189, 248, 0.08), transparent 55%);
+        }
+
+        .block-container {
+            padding-top: 1.4rem !important;
+            padding-bottom: 3rem !important;
+            max-width: 1480px;
+        }
+
+        /* Sidebar terminal styling */
+        section[data-testid="stSidebar"] {
+            background: var(--bg-sidebar) !important;
+            border-right: 1px solid var(--border-subtle) !important;
+        }
+        section[data-testid="stSidebar"] .stMarkdown h1,
+        section[data-testid="stSidebar"] .stMarkdown h2,
+        section[data-testid="stSidebar"] .stMarkdown h3 {
+            color: #F1F5F9 !important;
+            letter-spacing: -0.01em;
+        }
+
+        /* Pro Hero Banner */
+        .pro-hero {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+            padding: 1.05rem 1.35rem;
+            margin-bottom: 1.1rem;
+            border-radius: 14px;
+            background: linear-gradient(135deg, rgba(15, 23, 42, 0.96) 0%, rgba(11, 17, 32, 0.92) 60%, rgba(6, 78, 59, 0.22) 100%);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+            box-shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+        }
+        .pro-hero-left {
+            display: flex;
+            flex-direction: column;
+            gap: 0.22rem;
+        }
+        .pro-brand-row {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
+        }
+        .pro-brand-title {
+            font-size: 1.42rem;
+            font-weight: 700;
+            letter-spacing: -0.025em;
+            color: #F8FAFC;
+            margin: 0;
+        }
+        .pro-badge {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.68rem;
+            font-weight: 600;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            padding: 0.22rem 0.58rem;
+            border-radius: 999px;
+            color: #34D399;
+            background: rgba(16, 185, 129, 0.13);
+            border: 1px solid rgba(16, 185, 129, 0.35);
+        }
+        .pro-subtitle {
+            font-size: 0.83rem;
+            color: var(--text-muted);
+            margin: 0;
+        }
+        .pro-telemetry-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .pro-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.42rem;
+            padding: 0.34rem 0.72rem;
+            border-radius: 9px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.74rem;
+            color: #CBD5E1;
+            background: rgba(15, 23, 42, 0.85);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+        }
+        .pro-pill strong {
+            color: #F8FAFC;
+            font-weight: 600;
+        }
+        .pro-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #10B981;
+            box-shadow: 0 0 8px rgba(16, 185, 129, 0.85);
+        }
+
+        /* Segmented Pill Navigation Tabs */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 0.4rem;
+            background: rgba(15, 23, 42, 0.85);
+            padding: 0.35rem;
+            border-radius: 12px;
+            border: 1px solid var(--border-subtle);
+            margin-bottom: 1rem;
+        }
+        .stTabs [data-baseweb="tab"] {
+            border-radius: 9px !important;
+            padding: 0.5rem 1.05rem !important;
+            color: #94A3B8 !important;
+            font-weight: 500 !important;
+            font-size: 0.88rem !important;
+            border: 1px solid transparent !important;
+            transition: all 0.16s ease;
+        }
+        .stTabs [data-baseweb="tab"]:hover {
+            color: #E2E8F0 !important;
+            background: rgba(30, 41, 59, 0.6) !important;
+        }
+        .stTabs [aria-selected="true"] {
+            color: #ECFDF5 !important;
+            background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(56, 189, 248, 0.12)) !important;
+            border: 1px solid rgba(16, 185, 129, 0.45) !important;
+            font-weight: 600 !important;
+        }
+        .stTabs [data-baseweb="tab-highlight"] {
+            display: none !important;
+        }
+
+        /* Institutional Metric Cards */
+        div[data-testid="stMetric"] {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 12px;
+            padding: 0.85rem 1rem !important;
+            box-shadow: 0 4px 16px rgba(2, 6, 23, 0.35);
+            transition: border-color 0.18s ease, transform 0.18s ease;
+        }
+        div[data-testid="stMetric"]:hover {
+            border-color: var(--border-accent);
+        }
+        div[data-testid="stMetricLabel"] {
+            font-size: 0.74rem !important;
+            font-weight: 600 !important;
+            text-transform: uppercase;
+            letter-spacing: 0.045em;
+            color: #94A3B8 !important;
+        }
+        div[data-testid="stMetricValue"] {
+            font-family: 'JetBrains Mono', monospace !important;
+            font-variant-numeric: tabular-nums;
+            font-size: 1.38rem !important;
+            font-weight: 700 !important;
+            color: #F8FAFC !important;
+        }
+        div[data-testid="stMetricDelta"] {
+            font-family: 'JetBrains Mono', monospace !important;
+            font-size: 0.76rem !important;
+        }
+
+        /* Primary & Secondary Buttons */
+        .stButton > button[kind="primary"] {
+            background: linear-gradient(135deg, #059669 0%, #10B981 100%) !important;
+            color: #02130D !important;
+            font-weight: 700 !important;
+            border: none !important;
+            border-radius: 9px !important;
+            letter-spacing: 0.01em;
+            box-shadow: 0 4px 14px rgba(16, 185, 129, 0.28);
+            transition: all 0.16s ease;
+        }
+        .stButton > button[kind="primary"]:hover {
+            filter: brightness(1.08);
+            box-shadow: 0 6px 20px rgba(16, 185, 129, 0.42);
+        }
+        .stButton > button[kind="secondary"], .stDownloadButton > button {
+            background: rgba(15, 23, 42, 0.85) !important;
+            color: #E2E8F0 !important;
+            border: 1px solid rgba(148, 163, 184, 0.22) !important;
+            border-radius: 9px !important;
+            font-weight: 500 !important;
+        }
+        .stButton > button[kind="secondary"]:hover, .stDownloadButton > button:hover {
+            border-color: var(--border-accent) !important;
+            color: #FFFFFF !important;
+        }
+
+        /* Inputs, Textareas, Expanders & DataFrames */
+        .stTextInput input, .stNumberInput input, .stTextArea textarea, div[data-baseweb="select"] > div {
+            background-color: #0B1221 !important;
+            border: 1px solid rgba(148, 163, 184, 0.18) !important;
+            border-radius: 9px !important;
+            color: #F1F5F9 !important;
+        }
+        .stTextArea textarea {
+            font-family: 'JetBrains Mono', monospace !important;
+            font-size: 0.82rem !important;
+        }
+        div[data-testid="stExpander"] {
+            background: rgba(14, 22, 38, 0.72) !important;
+            border: 1px solid var(--border-subtle) !important;
+            border-radius: 12px !important;
+        }
+        div[data-testid="stDataFrame"] {
+            border: 1px solid var(--border-subtle);
+            border-radius: 10px;
+            overflow: hidden;
+        }
+        hr {
+            border-color: rgba(148, 163, 184, 0.12) !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+inject_pro_dashboard_theme()
+
 
 def get_secret(key: str, default: str = "") -> str:
     val = os.getenv(key)
@@ -366,7 +618,36 @@ eff_taker = float(taker_pct) * (1.0 + float(fee_tax_pct) / 100.0)
 # ==========================================
 # MAIN INTERFACE
 # ==========================================
-st.title("Strategy Lab Pro")
+# Institutional AI Dashboard Header Banner
+if df is not None and not df.empty:
+    _raw_sub = df.attrs.get("raw_subbars")
+    _sub_active = bool(use_subbar_replay and _raw_sub is not None and len(_raw_sub) > len(df))
+    _engine_pill = f"1m Sub-Bar ({len(_raw_sub):,})" if _sub_active else "Signal-Bar"
+    _ds_pill = f"{selected_csv} · {int(df['InTestWindow'].sum()):,} bars"
+else:
+    _engine_pill = "Standby"
+    _ds_pill = "No Dataset Loaded"
+
+st.markdown(
+    f"""
+    <div class="pro-hero">
+      <div class="pro-hero-left">
+        <div class="pro-brand-row">
+          <h1 class="pro-brand-title">Strategy Lab Pro</h1>
+          <span class="pro-badge">AI Quant Terminal</span>
+        </div>
+        <p class="pro-subtitle">Sub-bar perpetuals execution simulator · Institutional walk-forward, friction &amp; Monte Carlo suite</p>
+      </div>
+      <div class="pro-telemetry-row">
+        <div class="pro-pill"><span class="pro-dot"></span><strong>{_engine_pill}</strong></div>
+        <div class="pro-pill">DATA <strong>{_ds_pill}</strong></div>
+        <div class="pro-pill">FEES <strong>{eff_maker:.3f}% / {eff_taker:.3f}%</strong></div>
+        <div class="pro-pill">TIE <strong>{tie_breaker.split(" ")[0]}</strong></div>
+      </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 tab_lab, tab_quant, tab_pine, tab_parity, tab_vault = st.tabs(
     ["Strategy Lab", "Quant Validation", "Pine Script v6 Export", "TV & Live Parity", "Vault & History"]
 )
