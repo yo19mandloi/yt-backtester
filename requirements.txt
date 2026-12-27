@@ -1,7 +1,8 @@
-streamlit>=1.50.0
+streamlit>=1.38.0
 pandas>=2.2.0
 numpy>=1.26.0
-plotly>=6.0.0
-backtesting>=0.6.0
-youtube-transcript-api>=1.0.0
+plotly>=5.22.0
+scipy>=1.13.0
+pyarrow>=16.0.0
 google-genai>=1.0.0
+youtube-transcript-api>=0.6.2
