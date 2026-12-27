@@ -336,7 +336,7 @@ def check_password_gate() -> None:
 check_password_gate()
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def cached_load_csv(filepath, resample_tf, align_utc, use_session, sess_start, sess_end):
     return load_and_prepare_csv(filepath, resample_tf, align_utc, use_session, sess_start, sess_end)
 
@@ -621,8 +621,9 @@ eff_taker = float(taker_pct) * (1.0 + float(fee_tax_pct) / 100.0)
 # Institutional AI Dashboard Header Banner
 if df is not None and not df.empty:
     _raw_sub = df.attrs.get("raw_subbars")
-    _sub_active = bool(use_subbar_replay and _raw_sub is not None and len(_raw_sub) > len(df))
-    _engine_pill = f"1m Sub-Bar ({len(_raw_sub):,})" if _sub_active else "Signal-Bar"
+    _sub_n = len(_raw_sub["ns"]) if isinstance(_raw_sub, dict) else 0
+    _sub_active = bool(use_subbar_replay and _sub_n > len(df))
+    _engine_pill = f"1m Sub-Bar ({_sub_n:,})" if _sub_active else "Signal-Bar"
     _ds_pill = f"{selected_csv} · {int(df['InTestWindow'].sum()):,} bars"
 else:
     _engine_pill = "Standby"
@@ -660,8 +661,8 @@ with tab_lab:
         test_bars = int(df["InTestWindow"].sum())
         raw_sub = df.attrs.get("raw_subbars")
         sub_label = (
-            f"1m Sub-Bar Replay ({len(raw_sub):,} sub-bars)"
-            if (use_subbar_replay and raw_sub is not None and len(raw_sub) > len(df))
+            f"1m Sub-Bar Replay ({len(raw_sub['ns']):,} sub-bars)"
+            if (use_subbar_replay and isinstance(raw_sub, dict) and len(raw_sub["ns"]) > len(df))
             else "Signal-Bar Replay"
         )
         st.caption(
