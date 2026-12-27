@@ -1279,9 +1279,9 @@ def _build_plotly_equity_chart(df: pd.DataFrame, equity_arr: np.ndarray, trades_
             x=idx_plot,
             y=eq_plot,
             name="Equity",
-            line=dict(color="#00E5A0", width=2),
+            line=dict(color="#10B981", width=2),
             fill="tozeroy",
-            fillcolor="rgba(0, 229, 160, 0.08)",
+            fillcolor="rgba(16, 185, 129, 0.12)",
         ),
         row=1,
         col=1,
@@ -1292,9 +1292,9 @@ def _build_plotly_equity_chart(df: pd.DataFrame, equity_arr: np.ndarray, trades_
             x=idx_plot,
             y=dd_pct,
             name="Drawdown %",
-            line=dict(color="#FF5252", width=1.5),
+            line=dict(color="#F43F5E", width=1.5),
             fill="tozeroy",
-            fillcolor="rgba(255, 82, 82, 0.18)",
+            fillcolor="rgba(244, 63, 94, 0.18)",
         ),
         row=2,
         col=1,
@@ -1306,12 +1306,12 @@ def _build_plotly_equity_chart(df: pd.DataFrame, equity_arr: np.ndarray, trades_
         margin=dict(l=40, r=20, t=40, b=30),
         showlegend=False,
         hovermode="x unified",
-        paper_bgcolor="#0E1117",
-        plot_bgcolor="#0E1117",
+        paper_bgcolor="#0B1120",
+        plot_bgcolor="#0B1120",
     )
-    fig.update_yaxes(title_text="Equity", row=1, col=1, gridcolor="#1E2530")
-    fig.update_yaxes(title_text="DD %", row=2, col=1, gridcolor="#1E2530")
-    fig.update_xaxes(gridcolor="#1E2530")
+    fig.update_yaxes(title_text="Equity", row=1, col=1, gridcolor="rgba(148, 163, 184, 0.10)")
+    fig.update_yaxes(title_text="DD %", row=2, col=1, gridcolor="rgba(148, 163, 184, 0.10)")
+    fig.update_xaxes(gridcolor="rgba(148, 163, 184, 0.10)")
 
     return fig.to_html(include_plotlyjs="cdn", full_html=False)
 
