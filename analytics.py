@@ -224,7 +224,7 @@ def build_mae_mfe_figure(trades_df: pd.DataFrame) -> go.Figure:
             y=wins["MFE_%"],
             mode="markers",
             name="Winning Trades",
-            marker=dict(color="#00E5A0", size=8, opacity=0.75),
+            marker=dict(color="#10B981", size=8, opacity=0.75),
             hovertemplate="Win | MAE: %{x:.2f}% | MFE: %{y:.2f}%<extra></extra>",
         )
     )
@@ -234,7 +234,7 @@ def build_mae_mfe_figure(trades_df: pd.DataFrame) -> go.Figure:
             y=losses["MFE_%"],
             mode="markers",
             name="Losing Trades",
-            marker=dict(color="#FF5252", size=8, opacity=0.75, symbol="x"),
+            marker=dict(color="#F43F5E", size=8, opacity=0.75, symbol="x"),
             hovertemplate="Loss | MAE: %{x:.2f}% | MFE: %{y:.2f}%<extra></extra>",
         )
     )
@@ -256,8 +256,8 @@ def build_mae_mfe_figure(trades_df: pd.DataFrame) -> go.Figure:
         xaxis_title="Max Adverse Excursion (MAE %)",
         yaxis_title="Max Favorable Excursion (MFE %)",
         height=420,
-        paper_bgcolor="#0E1117",
-        plot_bgcolor="#0E1117",
+        paper_bgcolor="#0B1120",
+        plot_bgcolor="#0B1120",
     )
     return fig
 
@@ -268,7 +268,7 @@ def build_monthly_returns_figure(trades_df: pd.DataFrame, initial_cash: float) -
     df["YM"] = df["ExitTime"].dt.strftime("%Y-%m")
     monthly = df.groupby("YM")["PnL"].sum().reset_index()
     monthly["Ret_%"] = (monthly["PnL"] / max(initial_cash, 1e-9)) * 100.0
-    colors = ["#00E5A0" if v >= 0 else "#FF5252" for v in monthly["PnL"]]
+    colors = ["#10B981" if v >= 0 else "#F43F5E" for v in monthly["PnL"]]
 
     fig = go.Figure(
         go.Bar(
@@ -285,8 +285,8 @@ def build_monthly_returns_figure(trades_df: pd.DataFrame, initial_cash: float) -
         xaxis_title="Month",
         yaxis_title="Return (%)",
         height=360,
-        paper_bgcolor="#0E1117",
-        plot_bgcolor="#0E1117",
+        paper_bgcolor="#0B1120",
+        plot_bgcolor="#0B1120",
     )
     return fig
 
@@ -335,8 +335,8 @@ def build_ist_heatmap_figure(trades_df: pd.DataFrame, metric: str = "Total PnL")
         xaxis_title="Entry Hour (IST)",
         yaxis_title="Day of Week",
         height=380,
-        paper_bgcolor="#0E1117",
-        plot_bgcolor="#0E1117",
+        paper_bgcolor="#0B1120",
+        plot_bgcolor="#0B1120",
     )
     return fig
 
@@ -407,8 +407,8 @@ def run_monte_carlo(
             )
         )
     fig.add_trace(go.Scatter(x=x_axis, y=p95_curve, name="95th Percentile", line=dict(color="#38BDF8", width=2, dash="dash")))
-    fig.add_trace(go.Scatter(x=x_axis, y=p50_curve, name="Median (50th)", line=dict(color="#00E5A0", width=2.5)))
-    fig.add_trace(go.Scatter(x=x_axis, y=p5_curve, name="Worst 5% (5th)", line=dict(color="#FF5252", width=2, dash="dash")))
+    fig.add_trace(go.Scatter(x=x_axis, y=p50_curve, name="Median (50th)", line=dict(color="#10B981", width=2.5)))
+    fig.add_trace(go.Scatter(x=x_axis, y=p5_curve, name="Worst 5% (5th)", line=dict(color="#F43F5E", width=2, dash="dash")))
 
     fig.update_layout(
         template="plotly_dark",
@@ -416,8 +416,8 @@ def run_monte_carlo(
         xaxis_title="Trade #",
         yaxis_title="Equity ($)",
         height=420,
-        paper_bgcolor="#0E1117",
-        plot_bgcolor="#0E1117",
+        paper_bgcolor="#0B1120",
+        plot_bgcolor="#0B1120",
     )
 
     summary = {
