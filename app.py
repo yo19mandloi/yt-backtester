@@ -9,8 +9,11 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from analytics import (
+    build_cost_stress_matrix,
     build_ist_heatmap_figure,
+    build_mae_mfe_figure,
     build_monthly_returns_figure,
+    build_rolling_wfo_folds,
     build_walk_forward_table,
     compute_quant_metrics,
     delete_strategy_from_vault,
@@ -21,10 +24,12 @@ from analytics import (
 )
 from engine import (
     DATA_DIR,
+    ExecutionConfig,
     FractionalBacktest,
     HISTORY_FILE,
     SESSION_PRESETS,
     apply_warmup_and_date_filter,
+    audit_strategy_code,
     compare_trades,
     execute_backtest,
     fetch_youtube_transcript,
@@ -46,7 +51,7 @@ from prompts import (
 # ==========================================
 # PAGE CONFIG & PASSWORD GATE
 # ==========================================
-st.set_page_config(page_title="Strategy Lab | YouTube-to-Backtest", layout="wide")
+st.set_page_config(page_title="Strategy Lab Pro | Sub-Bar Quant Backtester", layout="wide")
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -64,7 +69,7 @@ def check_password_gate() -> None:
     if not app_password or st.session_state.get("authenticated", False):
         return
 
-    st.title("Strategy Lab")
+    st.title("Strategy Lab Pro")
     st.caption("Protected workspace. Enter your app password to continue.")
     entered = st.text_input("App Password", type="password")
     if st.button("Unlock", type="primary"):
@@ -144,7 +149,7 @@ uploaded_files = st.sidebar.file_uploader(
     "Upload 1 or multiple CSV / ZIP files",
     type=["csv", "zip"],
     accept_multiple_files=True,
-    help="Select multiple Binance monthly .zip or .csv files at once to merge.",
+    help="Select multiple Binance monthly .zip or TradingView .csv files at once to merge.",
 )
 
 if uploaded_files:
@@ -155,9 +160,9 @@ if uploaded_files:
     )
     save_name = st.sidebar.text_input("Save dataset as", value=default_name)
 
-    if st.sidebar.button("Merge & Save Dataset", width="stretch", type="primary"):
+    if st.sidebar.button("Merge & Save Dataset", use_container_width=True, type="primary"):
         try:
-            with st.spinner("Merging and cleaning files..."):
+            with st.spinner("Merging, normalizing UTC timestamps, and saving..."):
                 frames = [read_single_ohlcv(f) for f in uploaded_files]
                 merged_df = pd.concat(frames, ignore_index=True)
                 merged_df = merged_df.drop_duplicates(subset=["time"]).sort_values("time")
@@ -181,9 +186,9 @@ if selected_csv:
         data=(DATA_DIR / selected_csv).read_bytes(),
         file_name=selected_csv,
         mime="text/csv",
-        width="stretch",
+        use_container_width=True,
     )
-    if st.sidebar.button("Delete Selected CSV", width="stretch"):
+    if st.sidebar.button("Delete Selected CSV", use_container_width=True):
         (DATA_DIR / selected_csv).unlink(missing_ok=True)
         st.rerun()
 
@@ -214,13 +219,40 @@ else:
     sess_end = preset_end
 
 st.sidebar.divider()
-st.sidebar.subheader("3. Costs & Execution")
-initial_cash = st.sidebar.number_input("Initial Capital", min_value=10.0, value=1000.0, step=100.0)
+st.sidebar.subheader("3. Pro Execution & Friction")
+initial_cash = st.sidebar.number_input("Initial Capital ($)", min_value=10.0, value=1000.0, step=100.0)
+
+use_subbar_replay = st.sidebar.checkbox(
+    "1m Sub-Bar Replay (Pro)",
+    value=True,
+    help="Evaluates signals on the resampled TF, but executes SL/TP/Trailing/Liquidation on underlying 1m bars.",
+)
+tie_breaker = st.sidebar.selectbox(
+    "Intrabar SL vs. TP Tie-Breaker",
+    options=["Conservative (SL First)", "OHLC Path (TV-like)", "Optimistic (TP First)"],
+    index=0,
+    help="Conservative assumes Stop Loss hits first whenever both SL and TP fall inside the same bar.",
+)
+limit_trade_through = st.sidebar.checkbox(
+    "Require Limit Trade-Through",
+    value=True,
+    help="Limit/TP orders only fill when price trades strictly past the level (prevents optimistic touch fills).",
+)
+
 c_f1, c_f2 = st.sidebar.columns(2)
-maker_pct = c_f1.number_input("Maker Fee (%)", min_value=0.0, value=0.02, step=0.01, format="%.3f")
-taker_pct = c_f2.number_input("Taker Fee (%)", min_value=0.0, value=0.05, step=0.01, format="%.3f")
+maker_pct = c_f1.number_input("Maker Fee (%)", min_value=0.0, value=0.02, step=0.005, format="%.4f")
+taker_pct = c_f2.number_input("Taker Fee (%)", min_value=0.0, value=0.05, step=0.005, format="%.4f")
+
 c_f3, c_f4 = st.sidebar.columns(2)
-slippage_pct = c_f3.number_input("Slippage (%)", min_value=0.0, value=0.02, step=0.01, format="%.3f")
+fee_tax_pct = c_f3.number_input(
+    "Fee Tax / GST (%)",
+    min_value=0.0,
+    max_value=50.0,
+    value=0.0,
+    step=1.0,
+    format="%.1f",
+    help="Set to 18.0 for Delta Exchange India (18% GST on trading fees).",
+)
 funding_8h_pct = c_f4.number_input(
     "8h Funding (%)",
     min_value=-1.0,
@@ -228,7 +260,30 @@ funding_8h_pct = c_f4.number_input(
     value=0.01,
     step=0.005,
     format="%.4f",
-    help="Positive = longs pay shorts every 8h held.",
+    help="Applied directly to equity & trade PnL at 05:30 / 13:30 / 21:30 IST. Positive = longs pay shorts.",
+)
+
+c_s1, c_s2 = st.sidebar.columns(2)
+half_spread_pct = c_s1.number_input("Half-Spread (%)", min_value=0.0, value=0.01, step=0.005, format="%.4f")
+base_slippage_pct = c_s2.number_input("Base Slippage (%)", min_value=0.0, value=0.01, step=0.005, format="%.4f")
+
+c_s3, c_s4 = st.sidebar.columns(2)
+vol_slippage_k = c_s3.number_input(
+    "Vol Slippage k",
+    min_value=0.0,
+    max_value=1.0,
+    value=0.05,
+    step=0.01,
+    format="%.3f",
+    help="Adds k * (bar_high - bar_low)/close adverse slippage on market/stop fills.",
+)
+maint_margin_pct = c_s4.number_input(
+    "Maint. Margin (%)",
+    min_value=0.1,
+    max_value=10.0,
+    value=0.5,
+    step=0.1,
+    format="%.2f",
 )
 
 exclusive_orders = st.sidebar.checkbox("Exclusive Orders (1 trade at a time)", value=True)
@@ -238,7 +293,7 @@ use_fractional = st.sidebar.checkbox(
     disabled=(FractionalBacktest is None),
 )
 auto_fix = st.sidebar.checkbox("Auto-Fix Code Errors (up to 3x)", value=True)
-render_plot = st.sidebar.checkbox("Render Interactive Bokeh Chart", value=True)
+render_plot = st.sidebar.checkbox("Render Interactive Equity Chart", value=True)
 
 # Load dataset & apply warmup + date filter
 full_df = None
@@ -280,14 +335,40 @@ if selected_csv:
     except Exception as e:
         st.error(f"Error loading CSV: {e}")
 
-effective_comm = ((float(maker_pct) + float(taker_pct)) / 2.0 + float(slippage_pct)) / 100.0
+
+def build_exec_config(props: dict) -> ExecutionConfig:
+    return ExecutionConfig(
+        initial_cash=float(initial_cash),
+        maker_fee_pct=float(maker_pct),
+        taker_fee_pct=float(taker_pct),
+        fee_tax_pct=float(fee_tax_pct),
+        half_spread_pct=float(half_spread_pct),
+        base_slippage_pct=float(base_slippage_pct),
+        vol_slippage_k=float(vol_slippage_k),
+        funding_rate_8h_pct=float(funding_8h_pct),
+        leverage=float(props.get("leverage", 1)),
+        maint_margin_rate=float(maint_margin_pct) / 100.0,
+        exclusive_orders=bool(exclusive_orders),
+        trade_on_close=bool(props.get("trade_on_close", False)),
+        hedging=bool(props.get("hedging", False)),
+        use_fractional=bool(use_fractional),
+        use_subbar_replay=bool(use_subbar_replay),
+        tie_breaker=str(tie_breaker),
+        limit_trade_through=bool(limit_trade_through),
+        order_size_mode=str(props.get("order_size_mode", "Strategy Default (Code)")),
+        order_size_val=float(props.get("order_size_val", 1.0)),
+    )
+
+
+eff_maker = float(maker_pct) * (1.0 + float(fee_tax_pct) / 100.0)
+eff_taker = float(taker_pct) * (1.0 + float(fee_tax_pct) / 100.0)
 
 # ==========================================
 # MAIN INTERFACE
 # ==========================================
-st.title("Strategy Lab")
+st.title("Strategy Lab Pro")
 tab_lab, tab_quant, tab_pine, tab_parity, tab_vault = st.tabs(
-    ["Strategy Lab", "Quant Validation", "Pine Script v6 Export", "TV Parity Checker", "Vault & History"]
+    ["Strategy Lab", "Quant Validation", "Pine Script v6 Export", "TV & Live Parity", "Vault & History"]
 )
 
 # ------------------------------------------
@@ -296,10 +377,16 @@ tab_lab, tab_quant, tab_pine, tab_parity, tab_vault = st.tabs(
 with tab_lab:
     if df is not None and not df.empty:
         test_bars = int(df["InTestWindow"].sum())
+        raw_sub = df.attrs.get("raw_subbars")
+        sub_label = (
+            f"1m Sub-Bar Replay ({len(raw_sub):,} sub-bars)"
+            if (use_subbar_replay and raw_sub is not None and len(raw_sub) > len(df))
+            else "Signal-Bar Replay"
+        )
         st.caption(
             f"Active dataset: **{selected_csv}** | **{test_bars:,} test bars** "
-            f"(+{actual_warmup:,} warmup bars) | {df.index.min()} to {df.index.max()} (IST) | "
-            f"Effective blended fee/side: **{effective_comm * 100:.3f}%**"
+            f"(+{actual_warmup:,} warmup) | {df.index.min()} to {df.index.max()} (IST) | "
+            f"**{sub_label}** | Maker/Taker: **{eff_maker:.4f}% / {eff_taker:.4f}%** | Tie-breaker: **{tie_breaker}**"
         )
     elif selected_csv:
         st.warning("Selected date range has 0 bars. Widen Start/End Date in the sidebar.")
@@ -366,26 +453,39 @@ with tab_lab:
         )
         st.session_state["extracted_rules"] = edited_rules
 
-        if st.button("Generate Backtesting.py Code", type="primary", disabled=not api_key):
+        if st.button("Generate Pro Strategy Code", type="primary", disabled=not api_key):
             try:
-                with st.spinner("Writing Python strategy code..."):
+                with st.spinner("Writing Strategy Lab Pro Python code..."):
                     client = get_gemini_client(api_key)
                     code = ai_generate_strategy_code(client, model_name, edited_rules, use_session)
                     st.session_state["strategy_code"] = code
                     st.session_state["strategy_params"] = {}
-                st.success("Strategy code generated! Inspect it below before running.")
+                st.success("Strategy code generated! Inspect the Pre-Flight Audit below before running.")
             except Exception as e:
                 st.error(f"Code generation failed: {e}")
 
     if st.session_state["strategy_code"]:
         st.divider()
-        st.subheader("Step 3: Strategy Settings & Run Backtest")
+        st.subheader("Step 3: Pre-Flight Audit, Settings & Run Backtest")
         edited_code = st.text_area(
             "Generated Strategy Class (Editable):",
             value=st.session_state["strategy_code"],
             height=300,
         )
         st.session_state["strategy_code"] = edited_code
+
+        # Automated AST Pre-Flight Code Audit
+        audit_findings = audit_strategy_code(edited_code)
+        if audit_findings:
+            for item in audit_findings:
+                sev = item["severity"]
+                msg = f"**{item['title']}** — {item['detail']}"
+                if sev == "ERROR":
+                    st.error(msg)
+                elif sev == "WARNING":
+                    st.warning(msg)
+                else:
+                    st.info(msg)
 
         strategy_params = {}
         with st.expander("Strategy Settings (Inputs & Properties)", expanded=True):
@@ -426,7 +526,7 @@ with tab_lab:
 
             with t_pr:
                 p1, p2, p3 = st.columns(3)
-                trade_on_close = p1.checkbox("Fill Orders on Bar Close", value=False)
+                trade_on_close = p1.checkbox("Fill Market Orders on Bar Close", value=False)
                 leverage = p2.number_input("Leverage (x)", min_value=1, max_value=100, value=1, step=1)
                 hedging = p3.checkbox("Allow Hedging (Long & Short)", value=False)
 
@@ -459,44 +559,38 @@ with tab_lab:
                 )
 
         st.session_state["strategy_params"] = strategy_params
-        st.session_state["last_props"] = {
+        props_now = {
             "trade_on_close": trade_on_close,
             "leverage": leverage,
             "hedging": hedging,
             "order_size_mode": order_size_mode,
             "order_size_val": order_size_val,
         }
+        st.session_state["last_props"] = props_now
 
-        if st.button("Run Backtest", type="primary", disabled=(df is None)):
+        if st.button("Run Pro Backtest", type="primary", disabled=(df is None)):
             max_attempts = 4 if (auto_fix and api_key) else 1
             current_code = edited_code
             status_box = st.empty()
+            exec_cfg = build_exec_config(props_now)
 
             for attempt in range(1, max_attempts + 1):
                 try:
-                    with st.spinner(f"Running backtest (attempt {attempt}/{max_attempts})..."):
-                        stats, trades_df, funding_summary, plot_html = execute_backtest(
+                    with st.spinner(f"Running Pro Sub-Bar Backtest (attempt {attempt}/{max_attempts})..."):
+                        stats, trades_df, cost_summary, plot_html = execute_backtest(
                             df=df,
                             code=current_code,
                             strategy_params=strategy_params,
-                            initial_cash=initial_cash,
-                            effective_commission=effective_comm,
-                            exclusive_orders=exclusive_orders,
-                            trade_on_close=trade_on_close,
-                            leverage=leverage,
-                            hedging=hedging,
-                            use_fractional=use_fractional,
-                            order_size_mode=order_size_mode,
-                            order_size_val=order_size_val,
-                            funding_rate_8h_pct=funding_8h_pct,
                             render_plot=render_plot,
+                            exec_config=exec_cfg,
                         )
 
                     st.session_state["strategy_code"] = current_code
                     st.session_state["last_stats"] = stats
                     st.session_state["last_trades"] = trades_df
-                    st.session_state["last_funding"] = funding_summary
+                    st.session_state["last_funding"] = cost_summary
                     st.session_state["last_plot_html"] = plot_html
+                    st.session_state.pop("mc_result", None)
 
                     save_to_history({
                         "Timestamp_IST": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -509,14 +603,16 @@ with tab_lab:
                         "Profit_Factor": round(float(stats["Profit Factor"]), 2) if pd.notna(stats["Profit Factor"]) else 0.0,
                         "Max_DD_%": round(float(stats["Max. Drawdown [%]"]), 2),
                         "Trades": int(stats["# Trades"]),
-                        "Funding_Est": funding_summary["total_funding"],
+                        "Fees_$": cost_summary["total_fees"],
+                        "Slippage_$": cost_summary["total_slippage"],
+                        "Funding_$": cost_summary["total_funding"],
                     })
 
                     status_box.empty()
                     if attempt > 1:
-                        st.success(f"Auto-fixed after {attempt - 1} retry(s)! Backtest completed.")
+                        st.success(f"Auto-fixed after {attempt - 1} retry(s)! Pro backtest completed.")
                     else:
-                        st.success("Backtest completed and saved to history!")
+                        st.success("Pro backtest completed and saved to history!")
                     break
                 except Exception as e:
                     err_trace = traceback.format_exc()
@@ -545,10 +641,15 @@ with tab_lab:
     if st.session_state["last_stats"] is not None:
         stats = st.session_state["last_stats"]
         trades_df = st.session_state["last_trades"]
-        funding = st.session_state["last_funding"] or {"total_funding": 0.0, "funding_intervals": 0}
+        costs = st.session_state["last_funding"] or {
+            "total_funding": 0.0,
+            "total_fees": 0.0,
+            "total_slippage": 0.0,
+            "liquidations": 0,
+        }
 
         st.divider()
-        st.subheader("Backtest Results")
+        st.subheader("Pro Backtest Results (Net of Fees, Slippage & 8h Funding)")
 
         c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
         c1.metric("Net Return", f"{stats['Return [%]']:.2f}%")
@@ -556,14 +657,19 @@ with tab_lab:
         c3.metric("Profit Factor", f"{stats['Profit Factor']:.2f}" if pd.notna(stats["Profit Factor"]) else "N/A")
         c4.metric("Max Drawdown", f"{stats['Max. Drawdown [%]']:.2f}%")
         c5.metric("# Trades", f"{int(stats['# Trades'])}")
-        c6.metric("Est. Funding", f"{funding['total_funding']:+.2f}")
+        c6.metric("Sharpe / Calmar", f"{stats.get('Sharpe Ratio', 0):.2f} / {stats.get('Calmar Ratio', 0):.2f}")
         c7.metric("Buy & Hold", f"{stats['Buy & Hold Return [%]']:.2f}%")
 
-        # Quick Save to Strategy Vault
+        f1, f2, f3, f4 = st.columns(4)
+        f1.metric("Fees Paid (Maker+Taker+Tax)", f"-${costs.get('total_fees', 0.0):.2f}")
+        f2.metric("Slippage + Spread Cost", f"-${costs.get('total_slippage', 0.0):.2f}")
+        f3.metric("8h Funding Net", f"{costs.get('total_funding', 0.0):+.2f}")
+        f4.metric("Liquidations", f"{costs.get('liquidations', 0)}")
+
         with st.expander("Save Current Strategy to Vault"):
             v_col1, v_col2 = st.columns([3, 1])
-            vault_name = v_col1.text_input("Strategy Name", placeholder="e.g., BTC_4H_CRT_15m_v1")
-            if v_col2.button("Save to Vault", width="stretch", type="primary"):
+            vault_name = v_col1.text_input("Strategy Name", placeholder="e.g., GOLD_ORB_15m_Pro_v1")
+            if v_col2.button("Save to Vault", use_container_width=True, type="primary"):
                 if not vault_name.strip():
                     st.warning("Enter a strategy name first.")
                 else:
@@ -585,156 +691,188 @@ with tab_lab:
                             },
                         },
                     )
-                    st.success(f"Saved to Vault as `{fname}`! Open the **Vault & History** tab to reload or export JSON.")
+                    st.success(f"Saved to Vault as `{fname}`!")
 
         if st.session_state["last_plot_html"]:
-            components.html(st.session_state["last_plot_html"], height=620, scrolling=True)
+            components.html(st.session_state["last_plot_html"], height=580, scrolling=False)
 
         with st.expander("Full Stats Table"):
             display_stats = {k: str(v) for k, v in stats.items() if not k.startswith("_")}
             st.table(pd.DataFrame(display_stats.items(), columns=["Metric", "Value"]))
 
-        with st.expander(f"Trade Log ({len(trades_df)} trades)"):
-            st.dataframe(trades_df, width="stretch")
+        with st.expander(f"Trade Log ({len(trades_df)} legs)"):
+            st.dataframe(trades_df, use_container_width=True)
             st.download_button(
                 "Download Trades CSV",
                 data=trades_df.to_csv(index=False),
-                file_name="backtest_trades.csv",
+                file_name="backtest_trades_pro.csv",
                 mime="text/csv",
             )
 
         st.subheader("AI Profitability Verdict & Suggestions")
         if st.button("Generate AI Audit", disabled=not api_key):
-            with st.spinner("Analysing metrics and trades..."):
+            with st.spinner("Analysing metrics, friction drag, and MAE/MFE..."):
                 client = get_gemini_client(api_key)
                 clean_stats = {
                     k: (round(float(v), 4) if isinstance(v, (int, float)) and pd.notna(v) else str(v))
                     for k, v in stats.items()
                     if not k.startswith("_")
                 }
+                qm_audit = compute_quant_metrics(trades_df, equity_curve=stats.get("_equity_curve"))
                 sample_csv = trades_df.head(15).to_csv(index=False) if not trades_df.empty else "No trades executed."
                 st.session_state["ai_verdict"] = ai_audit_results(
-                    client, model_name, st.session_state["extracted_rules"], clean_stats, funding, sample_csv
+                    client, model_name, st.session_state["extracted_rules"], clean_stats, costs, sample_csv, qm_audit
                 )
 
         if st.session_state["ai_verdict"]:
             st.markdown(st.session_state["ai_verdict"])
 
 # ------------------------------------------
-# TAB 2: QUANT VALIDATION (PHASE 2)
+# TAB 2: INSTITUTIONAL QUANT VALIDATION
 # ------------------------------------------
 with tab_quant:
-    st.subheader("Quant Validation & Stress Testing")
+    st.subheader("Institutional Quant Validation & Stress Testing")
 
     if st.session_state["last_trades"] is None or st.session_state["last_trades"].empty:
-        st.info("Run a backtest in the **Strategy Lab** tab first to unlock heatmaps and Monte Carlo validation.")
+        st.info("Run a backtest in the **Strategy Lab** tab first to unlock quant diagnostics.")
     else:
         trades_df = st.session_state["last_trades"]
-        qm = compute_quant_metrics(trades_df)
+        eq_curve = st.session_state["last_stats"].get("_equity_curve") if st.session_state["last_stats"] is not None else None
+        n_trials_dsr = st.slider(
+            "Assumed Parameter Trials (for Deflated Sharpe Ratio)",
+            min_value=1,
+            max_value=100,
+            value=10,
+            step=1,
+            help="Adjusts Sharpe significance for multiple-testing / optimization bias.",
+        )
+        qm = compute_quant_metrics(trades_df, equity_curve=eq_curve, n_trials=n_trials_dsr)
 
         q1, q2, q3, q4, q5, q6 = st.columns(6)
-        q1.metric("Expectancy / Trade", f"{qm['expectancy']:+.2f}")
+        q1.metric("Expectancy / Trade", f"${qm['expectancy']:+.2f}")
         q2.metric("Payoff Ratio", f"{qm['payoff_ratio']:.2f}")
         q3.metric("Max Losing Streak", f"{qm['max_consec_losses']}")
-        q4.metric("Avg Win / Loss", f"+{qm['avg_win']:.1f} / -{qm['avg_loss']:.1f}")
-        q5.metric("Longs (WR / PnL)", f"{qm['long_count']} | {qm['long_wr']}%", f"{qm['long_pnl']:+.1f}")
-        q6.metric("Shorts (WR / PnL)", f"{qm['short_count']} | {qm['short_wr']}%", f"{qm['short_pnl']:+.1f}")
+        q4.metric("Outlier-Stripped PF", f"{qm['outlier_stripped_pf']:.2f}", f"Net ${qm['outlier_stripped_pnl']:+.1f}")
+        q5.metric("PSR / DSR Confidence", f"{qm['psr_pct']}% / {qm['dsr_pct']}%")
+        q6.metric("Avg MAE / MFE", f"{qm['avg_mae']:.2f}% / {qm['avg_mfe']:.2f}%")
+
+        ls1, ls2, ls3 = st.columns(3)
+        ls1.metric("Longs (Count | WR)", f"{qm['long_count']} | {qm['long_wr']}%", f"${qm['long_pnl']:+.2f}")
+        ls2.metric("Shorts (Count | WR)", f"{qm['short_count']} | {qm['short_wr']}%", f"${qm['short_pnl']:+.2f}")
+        ls3.metric("Gross vs Net PnL", f"${qm['gross_pnl']:+.2f}", f"Friction -${qm['total_fees'] + qm['total_slippage'] - qm['total_funding']:.2f}")
 
         st.divider()
-        st.plotly_chart(build_monthly_returns_figure(trades_df, initial_cash), width="stretch")
+        st.subheader("Execution Friction Stress Matrix (1x to 3x Costs)")
+        stress_df = build_cost_stress_matrix(trades_df, initial_cash)
+        if not stress_df.empty:
+            st.dataframe(stress_df, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.plotly_chart(build_mae_mfe_figure(trades_df), use_container_width=True)
+
+        st.divider()
+        st.plotly_chart(build_monthly_returns_figure(trades_df, initial_cash), use_container_width=True)
 
         st.divider()
         hm_metric = st.radio(
             "IST Heatmap Metric",
-            ["Total PnL", "Win Rate (%)", "Trade Count"],
+            ["Total PnL", "Win Rate (%)", "Expectancy ($)", "Trade Count"],
             horizontal=True,
         )
-        st.plotly_chart(build_ist_heatmap_figure(trades_df, metric=hm_metric), width="stretch")
+        st.plotly_chart(build_ist_heatmap_figure(trades_df, metric=hm_metric), use_container_width=True)
 
         st.divider()
-        st.subheader("Monte Carlo Trade-Order Simulator")
-        mc1, mc2, mc3 = st.columns([2, 2, 1])
-        n_sims = mc1.slider("Number of Simulations", min_value=100, max_value=2000, value=1000, step=100)
-        mc_mode = mc2.selectbox("Simulation Mode", ["Additive (PnL)", "Compounded (ReturnPct)"])
-        run_mc = mc3.button("Run Monte Carlo", type="primary", width="stretch")
+        st.subheader("Monte Carlo Stress Simulator")
+        mc1, mc2, mc3, mc4 = st.columns([2, 2, 2, 1])
+        n_sims = mc1.slider("Simulations", min_value=200, max_value=3000, value=1000, step=200)
+        mc_mode = mc2.selectbox("Equity Mode", ["Additive (PnL)", "Compounded (ReturnPct)"])
+        mc_sampling = mc3.selectbox("Sampling Method", ["Shuffle (Permutation)", "Block-Bootstrap (With Replacement)"])
+        run_mc = mc4.button("Run MC", type="primary", use_container_width=True)
 
         if run_mc or "mc_result" in st.session_state:
             if run_mc:
-                st.session_state["mc_result"] = run_monte_carlo(trades_df, initial_cash, n_sims=n_sims, mode=mc_mode)
+                st.session_state["mc_result"] = run_monte_carlo(
+                    trades_df, initial_cash, n_sims=n_sims, mode=mc_mode, sampling=mc_sampling
+                )
             mc_sum, mc_fig = st.session_state["mc_result"]
             s1, s2, s3, s4, s5 = st.columns(5)
-            s1.metric("Median Final Equity", f"{mc_sum['median_equity']:.2f}")
-            s2.metric("Worst 5% Equity", f"{mc_sum['p5_equity']:.2f}")
+            s1.metric("Median Equity", f"${mc_sum['median_equity']:.2f}")
+            s2.metric("Worst 5% Equity", f"${mc_sum['p5_equity']:.2f}")
             s3.metric("Median Max DD", f"{mc_sum['median_dd_pct']:.1f}%")
             s4.metric("Worst 5% Max DD", f"{mc_sum['p95_worst_dd_pct']:.1f}%")
             s5.metric("Risk of 50% DD", f"{mc_sum['risk_of_50_dd_pct']:.1f}%")
-            st.plotly_chart(mc_fig, width="stretch")
+            st.plotly_chart(mc_fig, use_container_width=True)
 
         st.divider()
-        st.subheader("Walk-Forward Split (In-Sample vs. Out-of-Sample)")
+        st.subheader("Walk-Forward Analysis (Single Split & Multi-Fold Purged WFO)")
         if full_df is None or not st.session_state["strategy_code"]:
-            st.caption("Load a dataset and generate strategy code to run a walk-forward split.")
+            st.caption("Load a dataset and generate strategy code to run Walk-Forward validation.")
         else:
-            wf1, wf2 = st.columns([3, 1])
-            is_pct = wf1.slider("In-Sample Split (%)", min_value=50, max_value=85, value=70, step=5)
-            is_start, is_end, oos_start, oos_end = split_walk_forward_dates(full_df, is_pct)
-            st.caption(
-                f"In-Sample: **{is_start} → {is_end}** | Out-of-Sample: **{oos_start} → {oos_end}** "
-                f"(Warmup buffer: {warmup_bars} bars each)"
+            wfo_mode = st.radio(
+                "Walk-Forward Mode",
+                ["Single IS/OOS Split", "Rolling Multi-Fold Purged WFO (with Embargo)"],
+                horizontal=True,
             )
-            if wf2.button("Run Walk-Forward", type="primary", width="stretch"):
-                try:
-                    props = st.session_state["last_props"]
-                    with st.spinner("Running In-Sample and Out-of-Sample backtests..."):
-                        is_df, _ = apply_warmup_and_date_filter(full_df, is_start, is_end, warmup_bars)
-                        oos_df, _ = apply_warmup_and_date_filter(full_df, oos_start, oos_end, warmup_bars)
+            props = st.session_state["last_props"]
+            exec_cfg = build_exec_config(props)
 
-                        is_stats, _, _, _ = execute_backtest(
-                            df=is_df,
-                            code=st.session_state["strategy_code"],
-                            strategy_params=st.session_state["strategy_params"],
-                            initial_cash=initial_cash,
-                            effective_commission=effective_comm,
-                            exclusive_orders=exclusive_orders,
-                            trade_on_close=props["trade_on_close"],
-                            leverage=props["leverage"],
-                            hedging=props["hedging"],
-                            use_fractional=use_fractional,
-                            order_size_mode=props["order_size_mode"],
-                            order_size_val=props["order_size_val"],
-                            funding_rate_8h_pct=funding_8h_pct,
-                            render_plot=False,
-                        )
-                        oos_stats, _, _, _ = execute_backtest(
-                            df=oos_df,
-                            code=st.session_state["strategy_code"],
-                            strategy_params=st.session_state["strategy_params"],
-                            initial_cash=initial_cash,
-                            effective_commission=effective_comm,
-                            exclusive_orders=exclusive_orders,
-                            trade_on_close=props["trade_on_close"],
-                            leverage=props["leverage"],
-                            hedging=props["hedging"],
-                            use_fractional=use_fractional,
-                            order_size_mode=props["order_size_mode"],
-                            order_size_val=props["order_size_val"],
-                            funding_rate_8h_pct=funding_8h_pct,
-                            render_plot=False,
-                        )
+            if wfo_mode == "Single IS/OOS Split":
+                wf1, wf2 = st.columns([3, 1])
+                is_pct = wf1.slider("In-Sample Split (%)", min_value=50, max_value=85, value=70, step=5)
+                is_start, is_end, oos_start, oos_end = split_walk_forward_dates(full_df, is_pct)
+                st.caption(f"In-Sample: **{is_start} → {is_end}** | Out-of-Sample: **{oos_start} → {oos_end}**")
+                if wf2.button("Run Split WFO", type="primary", use_container_width=True):
+                    try:
+                        with st.spinner("Running In-Sample and Out-of-Sample Pro backtests..."):
+                            is_df, _ = apply_warmup_and_date_filter(full_df, is_start, is_end, warmup_bars)
+                            oos_df, _ = apply_warmup_and_date_filter(full_df, oos_start, oos_end, warmup_bars)
+                            is_stats, _, _, _ = execute_backtest(is_df, st.session_state["strategy_code"], st.session_state["strategy_params"], render_plot=False, exec_config=exec_cfg)
+                            oos_stats, _, _, _ = execute_backtest(oos_df, st.session_state["strategy_code"], st.session_state["strategy_params"], render_plot=False, exec_config=exec_cfg)
 
-                    wf_table = build_walk_forward_table(is_stats, oos_stats)
-                    st.table(wf_table)
-
-                    is_pf = float(is_stats["Profit Factor"]) if pd.notna(is_stats["Profit Factor"]) else 0.0
-                    oos_pf = float(oos_stats["Profit Factor"]) if pd.notna(oos_stats["Profit Factor"]) else 0.0
-                    if oos_pf >= 1.2 and (is_pf == 0 or oos_pf >= is_pf * 0.7):
-                        st.success("Out-of-sample performance holds up well relative to in-sample.")
-                    elif oos_pf >= 1.0:
-                        st.warning("Out-of-sample is marginally profitable but noticeably weaker than in-sample.")
-                    else:
-                        st.error("Out-of-sample is unprofitable — high risk of overfitting to historical data.")
-                except Exception as e:
-                    st.error(f"Walk-forward failed: {e}")
+                        st.table(build_walk_forward_table(is_stats, oos_stats))
+                        is_pf = float(is_stats["Profit Factor"]) if pd.notna(is_stats["Profit Factor"]) else 0.0
+                        oos_pf = float(oos_stats["Profit Factor"]) if pd.notna(oos_stats["Profit Factor"]) else 0.0
+                        if oos_pf >= 1.2 and (is_pf == 0 or oos_pf >= is_pf * 0.7):
+                            st.success("Out-of-sample performance holds up strongly relative to in-sample.")
+                        elif oos_pf >= 1.0:
+                            st.warning("Out-of-sample is marginally profitable but noticeably weaker than in-sample.")
+                        else:
+                            st.error("Out-of-sample is unprofitable — high risk of overfitting.")
+                    except Exception as e:
+                        st.error(f"Walk-forward failed: {e}")
+            else:
+                mf1, mf2, mf3 = st.columns([2, 2, 1])
+                n_folds = mf1.slider("Number of Folds", min_value=2, max_value=6, value=4, step=1)
+                embargo_days = mf2.slider("Purge Embargo Gap (days)", min_value=0, max_value=14, value=2, step=1)
+                if mf3.button("Run Rolling WFO", type="primary", use_container_width=True):
+                    try:
+                        folds = build_rolling_wfo_folds(full_df, n_folds=n_folds, is_ratio=0.7, embargo_days=embargo_days)
+                        fold_rows = []
+                        with st.spinner(f"Running {len(folds)} purged rolling WFO folds..."):
+                            for f in folds:
+                                is_df, _ = apply_warmup_and_date_filter(full_df, f["is_start"], f["is_end"], warmup_bars)
+                                oos_df, _ = apply_warmup_and_date_filter(full_df, f["oos_start"], f["oos_end"], warmup_bars)
+                                if is_df.empty or oos_df.empty:
+                                    continue
+                                is_st, _, _, _ = execute_backtest(is_df, st.session_state["strategy_code"], st.session_state["strategy_params"], render_plot=False, exec_config=exec_cfg)
+                                oos_st, _, _, _ = execute_backtest(oos_df, st.session_state["strategy_code"], st.session_state["strategy_params"], render_plot=False, exec_config=exec_cfg)
+                                fold_rows.append({
+                                    "Fold": f["fold"],
+                                    "IS Window": f"{f['is_start']} → {f['is_end']}",
+                                    "OOS Window": f"{f['oos_start']} → {f['oos_end']}",
+                                    "IS Return %": is_st["Return [%]"],
+                                    "OOS Return %": oos_st["Return [%]"],
+                                    "IS PF": is_st["Profit Factor"],
+                                    "OOS PF": oos_st["Profit Factor"],
+                                    "OOS Trades": int(oos_st["# Trades"]),
+                                })
+                        if fold_rows:
+                            res_df = pd.DataFrame(fold_rows)
+                            st.dataframe(res_df, use_container_width=True, hide_index=True)
+                            pass_folds = int((res_df["OOS PF"].fillna(0) >= 1.0).sum())
+                            st.info(f"Profitable OOS Folds: **{pass_folds} / {len(res_df)}**")
+                    except Exception as e:
+                        st.error(f"Rolling WFO failed: {e}")
 
 # ------------------------------------------
 # TAB 3: PINE SCRIPT V6 EXPORT
@@ -770,26 +908,27 @@ with tab_pine:
             )
 
 # ------------------------------------------
-# TAB 4: TRADINGVIEW PARITY CHECKER
+# TAB 4: TRADINGVIEW & LIVE EXECUTION PARITY CHECKER
 # ------------------------------------------
 with tab_parity:
-    st.subheader("TradingView Parity Checker (Trade-Diff)")
+    st.subheader("TradingView & Live Exchange Parity Checker")
     st.caption(
-        "Upload TradingView's **Strategy Tester → List of Trades → Export data** CSV to compare against your latest Python backtest."
+        "Upload TradingView's **List of Trades** CSV or a **Live Exchange Order History CSV** (Binance/Delta) "
+        "to audit fill-price drift, slippage, and timestamp parity against Strategy Lab Pro."
     )
 
     if st.session_state["last_trades"] is None or st.session_state["last_trades"].empty:
         st.info("Run a backtest in the **Strategy Lab** tab first.")
     else:
-        tv_file = st.file_uploader("Upload TradingView List of Trades CSV", type=["csv"], key="tv_diff_upload")
+        tv_file = st.file_uploader("Upload TradingView or Live Exchange CSV", type=["csv"], key="tv_diff_upload")
         p_c1, p_c2 = st.columns(2)
         tz_shift = p_c1.number_input(
-            "Shift TV Timestamps (hours)",
+            "Shift Uploaded Timestamps (hours)",
             min_value=-12.0,
             max_value=14.0,
             value=0.0,
             step=0.5,
-            help="Use 0 if your TradingView chart is already in IST. Use 5.5 if exported in UTC.",
+            help="Use 0 if already in IST. Use 5.5 if exported in UTC.",
         )
         price_tol = p_c2.number_input("Price Tolerance (%)", min_value=0.0, value=0.05, step=0.01, format="%.3f")
 
@@ -800,10 +939,13 @@ with tab_parity:
 
                 matches = int((diff_df["Status"] == "MATCH").sum())
                 total = len(diff_df)
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Matched Trades", f"{matches} / {total}")
-                m2.metric("Python Trades", len(st.session_state["last_trades"]))
-                m3.metric("TradingView Trades", len(tv_trades))
+                avg_drift = float(diff_df["Entry_Diff_%"].dropna().mean()) if not diff_df["Entry_Diff_%"].dropna().empty else 0.0
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Matched Entries", f"{matches} / {total}")
+                m2.metric("Python Unique Trades", int(st.session_state["last_trades"]["PositionID"].nunique()) if "PositionID" in st.session_state["last_trades"].columns else len(st.session_state["last_trades"]))
+                m3.metric("Uploaded Trades", len(tv_trades))
+                m4.metric("Avg Entry Drift", f"{avg_drift:.4f}%")
 
                 first_err = diff_df[diff_df["Status"] != "MATCH"]
                 if not first_err.empty:
@@ -813,11 +955,11 @@ with tab_parity:
                         f"| Time diff: `{row['Time_Diff_Min']}` min | Entry diff: `{row['Entry_Diff_%']}`%"
                     )
                 else:
-                    st.success("All trades match within your tolerance!")
+                    st.success("All entries match within your tolerance!")
 
-                st.dataframe(diff_df, width="stretch")
+                st.dataframe(diff_df, use_container_width=True)
             except Exception as e:
-                st.error(f"Could not parse TradingView CSV: {e}")
+                st.error(f"Could not parse uploaded CSV: {e}")
 
 # ------------------------------------------
 # TAB 5: FULL-CODE STRATEGY VAULT & HISTORY
@@ -855,7 +997,7 @@ with tab_vault:
             with st.expander(header):
                 st.caption(f"Dataset: `{item.get('dataset', 'N/A')}` | Resample: `{item.get('resample', 'N/A')}`")
                 b1, b2, b3 = st.columns(3)
-                if b1.button("Load into Lab", key=f"load_{fname}", type="primary", width="stretch"):
+                if b1.button("Load into Lab", key=f"load_{fname}", type="primary", use_container_width=True):
                     st.session_state["extracted_rules"] = item.get("rules", "")
                     st.session_state["strategy_code"] = item.get("python_code", "")
                     st.session_state["pine_code"] = item.get("pine_code", "")
@@ -878,9 +1020,9 @@ with tab_vault:
                     file_name=fname,
                     mime="application/json",
                     key=f"dl_{fname}",
-                    width="stretch",
+                    use_container_width=True,
                 )
-                if b3.button("Delete", key=f"del_{fname}", width="stretch"):
+                if b3.button("Delete", key=f"del_{fname}", use_container_width=True):
                     delete_strategy_from_vault(fname)
                     st.rerun()
 
@@ -891,7 +1033,7 @@ with tab_vault:
             hist_df = pd.read_csv(HISTORY_FILE, on_bad_lines="skip")
             if not hist_df.empty and "Return_%" in hist_df.columns:
                 hist_df = hist_df.sort_values(by="Return_%", ascending=False)
-            st.dataframe(hist_df, width="stretch")
+            st.dataframe(hist_df, use_container_width=True)
             h_c1, h_c2 = st.columns([3, 1])
             h_c1.download_button(
                 "Download History CSV",
@@ -899,7 +1041,7 @@ with tab_vault:
                 file_name="backtest_history.csv",
                 mime="text/csv",
             )
-            if h_c2.button("Clear History", width="stretch"):
+            if h_c2.button("Clear History", use_container_width=True):
                 HISTORY_FILE.unlink(missing_ok=True)
                 st.rerun()
         except Exception as e:
