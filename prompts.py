@@ -1,4 +1,17 @@
+"""
+Strategy Lab Pro — Gemini AI Prompts & Code Generation
+======================================================
+Generates clean, non-repainting Python strategies targeting Strategy Lab Pro's
+Sub-Bar Execution Engine (with native multi-TP, step-up BE, trailing SL,
+and strict Asia/Kolkata IST timestamps) plus matching Pine Script v6 exports.
+"""
+
+from __future__ import annotations
+
+import json
 import re
+from typing import Any, Dict
+
 from google import genai
 
 
@@ -6,162 +19,151 @@ def get_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-def extract_code_block(text: str, lang: str = "python") -> str:
-    fence = "`" * 3
-    match = re.search(rf"{fence}{lang}\s*(.*?){fence}", text, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    match = re.search(rf"{fence}\s*(.*?){fence}", text, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
+def _strip_code_fences(text: str) -> str:
+    m = re.search(r"```(?:python|pine|pinescript|javascript)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    return m.group(1).strip() if m else text.strip()
 
 
-def ai_extract_rules(client: genai.Client, model: str, source_text: str, source_label: str) -> str:
-    prompt = (
-        "You are a quantitative trading analyst. Read the following trading content (YouTube transcript, "
-        "plain-English notes, or Pine Script) and extract the strategy into a strict, objective, backtestable specification.\n\n"
-        f"Source: {source_label}\n\n"
-        f"Content:\n\"\"\"{source_text}\"\"\"\n\n"
-        "Output in clean Markdown with these exact sections:\n"
-        "- **Strategy Name:**\n"
-        "- **Recommended Timeframe(s):**\n"
-        "- **Indicators / Price Action Concepts:**\n"
-        "- **Long Entry Rules:** (step-by-step)\n"
-        "- **Short Entry Rules:** (step-by-step)\n"
-        "- **Stop Loss (SL):**\n"
-        "- **Take Profit (TP) / Exit Rules:**\n"
-        "- **Filters / Edge Cases:** (e.g., session, trend filter, expiry)\n"
-        "- **Missing or Ambiguous Details:** (flag anything missing and suggest a sensible default)\n\n"
-        "If the content is in Hindi or Hinglish, translate and present the rules clearly in English.\n"
-    )
-    resp = client.models.generate_content(model=model, contents=prompt)
-    return resp.text
+def ai_extract_rules(client: genai.Client, model_name: str, source_text: str, source_label: str) -> str:
+    prompt = f"""You are a quantitative trading researcher.
+Extract a precise, unambiguous, non-repainting trading strategy specification from the source below ({source_label}).
+
+Output structured Markdown with these exact sections:
+1. **Market & Timeframe** (signal timeframe, session timezone — default Asia/Kolkata IST if intraday)
+2. **Indicators & Non-Repainting Rules** (specify exact periods and whether higher-TF values must be shifted by 1 completed bar)
+3. **Long Entry Conditions** (exact trigger: confirmed candle close, stop breakout, or limit retest)
+4. **Short Entry Conditions**
+5. **Risk Management & Multi-TP Exits** (SL %, ADR/ATR mult, TP1/TP2/TP3 splits, Breakeven / Trailing SL, daily time exits, max trades per day)
+6. **Filters & Ambiguities** (list any missing parameters with sensible defaults clearly marked)
+
+SOURCE:
+{source_text[:18000]}
+"""
+    resp = client.models.generate_content(model=model_name, contents=prompt)
+    return (resp.text or "").strip()
 
 
-def ai_generate_strategy_code(client: genai.Client, model: str, rules: str, use_session: bool) -> str:
-    fence = "`" * 3
-    session_instruction = (
-        "6. IST Session Filter: The DataFrame contains a column `InSession` (1 = inside active IST session, 0 = outside). "
-        "Check `if self.data.InSession[-1] == 1:` before opening any new trade. Existing trades may still hit SL/TP outside the session."
+def ai_generate_strategy_code(
+    client: genai.Client,
+    model_name: str,
+    rules: str,
+    use_session: bool,
+) -> str:
+    session_note = (
+        "Check `self.in_session` before opening new trades."
         if use_session
-        else "6. Trade 24/7 (no session filter required)."
+        else "Trade 24/7 unless the rules specify an explicit IST time window."
     )
+    prompt = f"""Write a clean, bug-free Python class `GeneratedStrategy(Strategy)` for **Strategy Lab Pro**.
 
-    prompt = (
-        "You are an expert Python quantitative developer specialising in the `backtesting` (Backtesting.py) library.\n"
-        "Convert the approved trading rules below into a single, clean, runnable Python `Strategy` subclass named `GeneratedStrategy`.\n\n"
-        f"Approved Rules:\n{rules}\n\n"
-        "STRICT TECHNICAL REQUIREMENTS:\n"
-        f"1. Output ONLY valid Python code inside a single {fence}python ... {fence} block. Do NOT include example `Backtest(...)` runner code or `print()` statements.\n"
-        "2. The class MUST be named `GeneratedStrategy` and inherit from `Strategy`.\n"
-        "3. Already imported in scope: `Strategy`, `crossover`, `pd` (pandas), `np` (numpy). Do NOT import `talib`, `pandas_ta`, or any external library. Write indicator calculations directly using `pandas` or `numpy`.\n"
-        "4. All indicators registered with `self.I(...)` must return a 1D numpy array or pandas Series of the exact same length as `self.data`.\n"
-        "5. Avoid lookahead bias: only reference closed/current bar values (`[-1]`, `[-2]`, etc.). If resampling to a higher timeframe on this IST-naive DataFrame, use TradingView UTC-aligned offsets: `resample('4h', offset='90min')`, `resample('1h', offset='30min')`, `resample('1D', offset='330min')`, shift by 1 completed bar so there is NO repainting, and `.reindex(self.data.df.index, method='ffill')`.\n"
-        f"{session_instruction}\n"
-        "7. For `self.buy(...)` and `self.sell(...)`, ensure `sl` and `tp` are strictly valid floats:\n"
-        "   - For `buy`: `sl < current_close < tp`\n"
-        "   - For `sell`: `tp < current_close < sl`\n"
-        "   Guard against invalid/NaN prices before placing orders.\n"
-        "8. Keep position sizing simple (omit `size` to use default; the user overrides sizing from the UI).\n"
-        "9. Expose key numeric/boolean inputs (like `rr_ratio`, `atr_period`, `ema_len`) as simple class attributes on `GeneratedStrategy` for the Settings UI.\n"
-        "10. When resampling with pandas, always use lowercase frequency strings ('4h', '1h', '15min', '5min') — NEVER uppercase 'H', 'T', or 'S'.\n"
-        "11. NEVER pass Pine Script arguments like 'comment', 'id', or 'qty' to `self.buy()` or `self.sell()`. Only use valid Backtesting.py parameters: `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
-        "12. `self.position` has NO `entry_price`, `sl`, or `tp` attributes (only `size`, `pl`, `pl_pct`, `is_long`, `is_short`, `close()`). To read entry price or modify SL/TP, use `self.trades[-1].entry_price`, `self.trades[-1].sl`, and `self.trades[-1].tp` after checking `if self.trades:`.\n"
-        "13. To match TradingView Pine Script math, always compute ATR and RSI using Wilder's RMA (`ewm(alpha=1/n, adjust=False)`), NOT SMA or standard EMA.\n"
-    )
-    resp = client.models.generate_content(model=model, contents=prompt)
-    return extract_code_block(resp.text, "python")
+STRICT ENGINE API & ANTI-REPAINTING RULES:
+1. Imports: `import numpy as np`, `import pandas as pd`, `from engine import Strategy`.
+2. Expose all tunable parameters as simple class-level scalars (int, float, bool, str) on `GeneratedStrategy` so the UI auto-generates inputs.
+3. Timestamps: `self.data.df.index` and `self.bar_time_ist` are ALWAYS timezone-aware `Asia/Kolkata` (IST). NEVER write naive `tz is None` fallbacks.
+4. Higher-TF / Daily indicators (e.g. Daily ADR, Prev Day High/Low): MUST use `.shift(1)` after daily aggregation before mapping back to intraday bars so there is ZERO same-day lookahead.
+5. Register indicators in `init(self)` via `self.I(lambda: arr, name='...')`.
+6. Use native Pro execution methods in `next(self)`:
+   - `self.open_long(sl=sl_px, tp_levels=[(tp1_px, 0.5), (tp2_px, 0.5)], breakeven_after_tp1=True, breakeven_buffer_pct=0.0, lock_tp1_after_tp2=False, trail_pct=None, limit=None, stop=None, tag='Long')`
+   - `self.open_short(sl=sl_px, tp_levels=[(tp1_px, 0.5), (tp2_px, 0.5)], breakeven_after_tp1=True, ...)`
+   - Single TP can pass `tp=tp_px` instead of `tp_levels`.
+   - To exit all open positions & cancel pending orders (e.g. daily time exit): `self.close_all(reason='Daily Exit')`.
+   - NEVER manually compute `int(self.position.size / 2)` for partial exits — always use `tp_levels`!
+7. Warmup & Session: Check `if not self.in_test_window: return` before submitting entries. {session_note}
+8. Validate prices before ordering: for Long ensure `sl < entry < tp`, for Short ensure `tp < entry < sl`, and guard against `np.isnan(...)`.
+9. Output ONLY valid Python code with no markdown explanation outside the code block.
+
+STRATEGY RULES:
+{rules}
+"""
+    resp = client.models.generate_content(model=model_name, contents=prompt)
+    return _strip_code_fences(resp.text or "")
 
 
 def ai_fix_strategy_code(
     client: genai.Client,
-    model: str,
+    model_name: str,
     rules: str,
     broken_code: str,
-    error_msg: str,
+    error_trace: str,
     use_session: bool,
 ) -> str:
-    fence = "`" * 3
-    session_note = (
-        "Keep the `if self.data.InSession[-1] == 1:` check before opening new trades."
-        if use_session
-        else "No session filter required."
-    )
-    prompt = (
-        "The following Backtesting.py `GeneratedStrategy` class threw an error during execution. "
-        "Fix the bug while strictly preserving the trading rules.\n\n"
-        f"Trading Rules:\n{rules}\n\n"
-        f"Broken Code:\n{fence}python\n{broken_code}\n{fence}\n\n"
-        f"Exact Error Traceback:\n{error_msg}\n\n"
-        "STRICT RULES:\n"
-        f"1. Return ONLY the complete, fixed Python code inside a single {fence}python ... {fence} block.\n"
-        "2. Keep the class name `GeneratedStrategy(Strategy)` and preserve its existing class-level input attributes.\n"
-        "3. Do NOT import external libraries (`talib`, `pandas_ta`, etc.). Only `Strategy`, `crossover`, `pd`, `np` are in scope.\n"
-        "4. Use lowercase pandas resample frequencies ('4h', '1h', '15min', '5min') with UTC-aligned offsets on IST data (`offset='90min'` for '4h', `offset='30min'` for '1h') — NEVER uppercase 'H', 'T', or 'S'.\n"
-        "5. NEVER pass Pine Script arguments like `comment`, `id`, or `qty` to `self.buy()` or `self.sell()`. Only use `size`, `limit`, `stop`, `sl`, `tp`, `tag`.\n"
-        "6. Ensure `sl` and `tp` are valid floats (buy: `sl < close < tp`; sell: `tp < close < sl`) and guard against `NaN`.\n"
-        f"7. {session_note}\n"
-        "8. `self.position` has NO `entry_price`, `sl`, or `tp` attributes. Use `self.trades[-1].entry_price`, `self.trades[-1].sl`, and `self.trades[-1].tp` after checking `if self.trades:`.\n"
-        "9. Use Wilder's RMA (`ewm(alpha=1/n, adjust=False)`) for ATR and RSI to match TradingView.\n"
-    )
-    resp = client.models.generate_content(model=model, contents=prompt)
-    return extract_code_block(resp.text, "python")
+    prompt = f"""Fix the Python `GeneratedStrategy(Strategy)` code below based on the traceback.
+Keep all Strategy Lab Pro rules (timezone-aware IST index, `.shift(1)` on HTF indicators, native `open_long`/`open_short` with `tp_levels`, no `int(self.position.size / 2)`).
+Return ONLY the complete fixed Python code.
+
+TRACEBACK:
+{error_trace[-4000:]}
+
+RULES:
+{rules[:6000]}
+
+BROKEN CODE:
+{broken_code}
+"""
+    resp = client.models.generate_content(model=model_name, contents=prompt)
+    return _strip_code_fences(resp.text or "")
 
 
 def ai_generate_pinescript(
     client: genai.Client,
-    model: str,
+    model_name: str,
     rules: str,
     python_code: str,
-    params: dict,
+    params: Dict[str, Any],
     sess_start: str,
     sess_end: str,
     use_session: bool,
 ) -> str:
-    fence = "`" * 3
-    sess_str = f"{sess_start.replace(':', '')}-{sess_end.replace(':', '')}"
-    prompt = (
-        "You are an expert TradingView Pine Script v6 developer.\n"
-        "Convert the strategy below into a clean, compilable, strictly NON-REPAINTING Pine Script v6 `strategy()`.\n\n"
-        f"Strategy Rules:\n{rules}\n\n"
-        f"Reference Python Code:\n{fence}python\n{python_code}\n{fence}\n\n"
-        f"Active Parameter Values: {params}\n"
-        f"IST Session Filter Enabled: {use_session} (Window: {sess_str} Asia/Kolkata)\n\n"
-        "STRICT REQUIREMENTS:\n"
-        f"1. Output ONLY valid Pine Script v6 code inside a single {fence}pinescript ... {fence} block.\n"
-        "2. Start with `//@version=6` and `strategy(..., overlay=true, process_orders_on_close=false)`.\n"
-        "3. Use `input.int`, `input.float`, `input.bool`, `input.string` with clear groups for all strategy parameters.\n"
-        "4. Include an optional IST session filter using `not na(time(timeframe.period, i_session, \"Asia/Kolkata\"))`.\n"
-        "5. If using higher-timeframe data via `request.security()`, ALWAYS use `[1]` with `lookahead=barmerge.lookahead_on` (or `barstate.isconfirmed` equivalent) so there is ZERO repainting.\n"
-        "6. Plot SL/TP levels when in a trade and include clean JSON webhook `alert_message` strings on `strategy.entry` / `strategy.exit`.\n"
-        "7. Ensure valid Pine Script v6 syntax (no deprecated v4/v5 functions, no multi-line ternary indentation bugs).\n"
-    )
-    resp = client.models.generate_content(model=model, contents=prompt)
-    return extract_code_block(resp.text, "pinescript")
+    prompt = f"""Convert this Strategy Lab Pro Python strategy into clean, non-repainting **TradingView Pine Script v6** (`//@version=6`).
+
+REQUIREMENTS:
+1. Exact logic parity with the Python code and active parameter overrides: {json.dumps(params)}
+2. Use `barstate.isconfirmed` for close-based triggers, `request.security(..., lookahead=barmerge.lookahead_off)` with `[1]` shift for HTF/Daily indicators.
+3. Anchor session/day resets explicitly to `"Asia/Kolkata"` (IST). Session filter enabled={use_session} ({sess_start}–{sess_end} IST).
+4. For multi-TP exits, set the final TP leg to `qty_percent=100` so no dust remains, and guard `entryDayId` for gap-proof daily time exits.
+5. Include JSON webhook alert messages (`BUY`, `SELL`, `EXIT`) compatible with automated execution.
+6. Output ONLY valid Pine Script v6 code.
+
+RULES:
+{rules[:6000]}
+
+PYTHON CODE:
+{python_code[:12000]}
+"""
+    resp = client.models.generate_content(model=model_name, contents=prompt)
+    return _strip_code_fences(resp.text or "")
 
 
 def ai_audit_results(
     client: genai.Client,
-    model: str,
+    model_name: str,
     rules: str,
-    stats_dict: dict,
-    funding_summary: dict,
-    trades_sample: str,
+    clean_stats: Dict[str, Any],
+    cost_summary: Dict[str, Any],
+    sample_trades_csv: str,
+    quant_metrics: Dict[str, Any] | None = None,
 ) -> str:
-    prompt = (
-        "You are a candid quantitative trading reviewer. Analyse the backtest results below and give a practical "
-        "profitability verdict and concrete improvement suggestions.\n\n"
-        f"Strategy Rules:\n\"\"\"{rules}\"\"\"\n\n"
-        f"Backtest Metrics:\n{stats_dict}\n\n"
-        f"Perpetual Funding Drag Estimate:\n{funding_summary}\n\n"
-        f"Sample of First 15 Trades (CSV):\n{trades_sample}\n\n"
-        "Provide:\n"
-        "1. **Verdict:** (Promising, Needs Filtering, Unprofitable, or Insufficient Sample Size)\n"
-        "2. **Key Strengths & Red Flags:** (Profit Factor, Win Rate vs. Avg R:R, Max Drawdown, trade count, funding drag)\n"
-        "3. **3 Specific Optimization Ideas:** (IST session tweaks, ATR volatility filter, HTF bias, RR adjustment, trailing stop)\n"
-        "4. **Next Parameter Test:** (one concrete change to try next)\n\n"
-        "Keep it concise, direct, and grounded in the numbers.\n"
-    )
-    resp = client.models.generate_content(model=model, contents=prompt)
-    return resp.text
+    prompt = f"""You are a senior quantitative portfolio manager auditing a Strategy Lab Pro backtest.
+Give a direct, honest, numbers-first verdict (no fluff) covering:
+1. **Verdict (Deployable / Needs Work / Overfit or No Edge)** — cite Return, Profit Factor, Max DD, Sharpe/DSR, and Outlier-Stripped PF.
+2. **Execution Friction Check** — analyze Fees, Slippage, 8h Funding drag, and Liquidations.
+3. **Exit & Asymmetric Edge Diagnosis** — evaluate Long vs Short performance and MAE vs MFE efficiency.
+4. **Top 3 Concrete Improvements** — specific parameter or structural changes to test next.
+
+STRATEGY RULES:
+{rules[:4000]}
+
+SUMMARY STATS:
+{json.dumps(clean_stats, indent=2)}
+
+COST SUMMARY:
+{json.dumps(cost_summary, indent=2)}
+
+QUANT METRICS:
+{json.dumps(quant_metrics or {}, indent=2)}
+
+SAMPLE TRADES:
+{sample_trades_csv[:4000]}
+"""
+    resp = client.models.generate_content(model=model_name, contents=prompt)
+    return (resp.text or "").strip()
